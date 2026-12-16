@@ -56,7 +56,7 @@ AgentBazaar 同时解决了两大关键瓶颈：
 ## 🏛️ 系统架构 (Architecture)
 
 ```text
-projects/devpost-open-agentic-web-2026/
+hackathon-devpost-open-agentic-web-2026/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py            # FastAPI 入口、静态资源路由、CORS
@@ -88,7 +88,8 @@ projects/devpost-open-agentic-web-2026/
 确保已安装 Python 3.10+。建议在虚拟环境或系统环境中安装依赖：
 
 ```bash
-cd projects/devpost-open-agentic-web-2026
+git clone https://github.com/Lightofwang/hackathon-devpost-open-agentic-web-2026.git
+cd hackathon-devpost-open-agentic-web-2026
 pip install -r requirements.txt
 ```
 
@@ -126,10 +127,9 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ## 🧪 自动化测试 (Automated Testing)
 
-运行全量测试套件：
+在项目根目录运行全量测试套件：
 
 ```bash
-cd projects/devpost-open-agentic-web-2026
 python3 -m unittest discover -s tests -v
 ```
 
