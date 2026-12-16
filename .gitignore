@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+data/*.db
+data/*.sqlite3
+.venv/
+venv/
+*.py[cod]
+.env
+.env.*
+.idea/
+.junie/
+.DS_Store
