@@ -1,7 +1,11 @@
-"""Unit tests for Trust Score calculation in AgentBazaar."""
+"""Unit tests for Trust Score calculation and verifiable source checks in AgentBazaar."""
 
+import os
+import tempfile
 import unittest
-from app.registry import calculate_trust_score
+from app.manifest import compute_manifest_signature, evaluate_source_verifiability
+from app.models import AgentCreate
+from app.registry import AgentRegistry, calculate_trust_score
 
 
 class TestTrustScore(unittest.TestCase):
@@ -96,6 +100,50 @@ class TestTrustScore(unittest.TestCase):
             p50_latency_ms=10,
         )
         self.assertLessEqual(score_high, 100)
+
+    def test_source_verifiability_and_signature(self):
+        """Test real domain/manifest verifiability scoring and canonical SHA-256 signature."""
+        score_local, reason_local = evaluate_source_verifiability("/api/agents/shop-tea-001/invoke")
+        self.assertEqual(score_local, 30)
+        self.assertEqual(reason_local, "verified_local_manifest")
+
+        score_bad, _ = evaluate_source_verifiability("not-a-valid-url")
+        self.assertEqual(score_bad, 0)
+
+        score_ext, reason_ext = evaluate_source_verifiability("http://127.0.0.1:59998/invoke")
+        self.assertLess(score_ext, 15)
+        self.assertEqual(reason_ext, "unverified_external_domain")
+
+        agents = [{"id": "a1", "capabilities": ["price.quote"], "endpoint": "/api/agents/a1/invoke"}]
+        sig1 = compute_manifest_signature("agentbazaar", "0.1", agents)
+        sig2 = compute_manifest_signature("agentbazaar", "0.1", agents)
+        self.assertEqual(sig1, sig2)
+        self.assertTrue(sig1.startswith("sha256:"))
+        tampered = [{"id": "a1", "capabilities": ["price.quote"], "endpoint": "http://evil.invalid/invoke"}]
+        self.assertNotEqual(sig1, compute_manifest_signature("agentbazaar", "0.1", tampered))
+
+    def test_registry_external_agent_verifiability_and_history(self):
+        """External unverified agent gets lower verifiable score and invocation logs record history."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "test.db"))
+            ext_agent = reg.create_agent(
+                AgentCreate(
+                    name="Unverified Shop",
+                    description="External unverified endpoint",
+                    capabilities=["price.quote"],
+                    endpoint="http://127.0.0.1:59997/invoke",
+                ),
+                base_url="http://localhost:8000",
+            )
+            self.assertLess(ext_agent.trust_breakdown.verifiable, 15)
+            self.assertLess(ext_agent.trust_score, 85)
+
+            before_hist = reg.get_agent_history("shop-tea-001")
+            reg.record_invocation("shop-tea-001", ok=False, latency_ms=1500)
+            after_hist = reg.get_agent_history("shop-tea-001")
+            self.assertEqual(len(after_hist), len(before_hist) + 1)
+            self.assertFalse(after_hist[-1]["ok"])
+            self.assertEqual(after_hist[-1]["latency_ms"], 1500)
 
 
 if __name__ == "__main__":

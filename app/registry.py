@@ -1,13 +1,15 @@
 """Agent registry and trust score calculation with SQLite persistence."""
 
 import contextlib
+import datetime
 import json
 import os
 import re
 import sqlite3
 import statistics
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+from app.manifest import evaluate_source_verifiability
 from app.models import Agent, AgentCreate, TrustBreakdown, Run, RunStep
 from app.seed import SEED_AGENTS
 
@@ -99,10 +101,50 @@ class AgentRegistry:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS invocation_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    latency_ms INTEGER NOT NULL,
+                    trust_score INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             cursor = conn.execute("SELECT COUNT(*) as count FROM agents")
             row = cursor.fetchone()
             if row and row["count"] == 0:
                 self._seed_initial_data(conn)
+            else:
+                log_row = conn.execute("SELECT COUNT(*) as count FROM invocation_logs").fetchone()
+                if log_row and log_row["count"] == 0:
+                    self._seed_invocation_logs(conn)
+
+    def _seed_invocation_logs(self, conn: sqlite3.Connection):
+        """Seed baseline invocation history points for existing seed agents."""
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for s in SEED_AGENTS:
+            lats = s.get("latencies", [s["p50_latency_ms"]])
+            total = max(1, s["calls_total"])
+            ok_count = s["calls_ok"]
+            verifiable = s.get("verifiable_score", 30)
+            for idx, lat in enumerate(lats):
+                # Approximate progressive trust trajectory for historical chart
+                sim_ok = 0 if (idx == 1 and ok_count < total) else 1
+                step_ok = max(0, ok_count - (len(lats) - 1 - idx))
+                step_tot = max(1, total - (len(lats) - 1 - idx))
+                sc, _ = calculate_trust_score(verifiable, step_ok, step_tot, lat)
+                ts = (now - datetime.timedelta(minutes=(len(lats) - idx) * 15)).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO invocation_logs (agent_id, ok, latency_ms, trust_score, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (s["id"], sim_ok, lat, sc, ts),
+                )
+        conn.commit()
 
     def _seed_initial_data(self, conn: sqlite3.Connection):
         for s in SEED_AGENTS:
@@ -140,11 +182,13 @@ class AgentRegistry:
                 ),
             )
         conn.commit()
+        self._seed_invocation_logs(conn)
 
     def reset_to_seeds(self):
         with self._conn() as conn:
             conn.execute("DELETE FROM agents")
             conn.execute("DELETE FROM runs")
+            conn.execute("DELETE FROM invocation_logs")
             self._seed_initial_data(conn)
 
     def _row_to_agent(self, row: sqlite3.Row) -> Agent:
@@ -169,12 +213,20 @@ class AgentRegistry:
         )
 
     def list_agents(
-        self, capability: Optional[str] = None, q: Optional[str] = None
+        self,
+        capability: Optional[str] = None,
+        q: Optional[str] = None,
+        sort: str = "trust_score",
     ) -> List[Agent]:
+        order_clauses = {
+            "trust_score": "ORDER BY trust_score DESC, calls_total DESC",
+            "trust_asc": "ORDER BY trust_score ASC, calls_total DESC",
+            "latency": "ORDER BY p50_latency_ms ASC, trust_score DESC",
+            "calls": "ORDER BY calls_total DESC, trust_score DESC",
+        }
+        order_sql = order_clauses.get(sort or "trust_score", order_clauses["trust_score"])
         with self._conn() as conn:
-            cursor = conn.execute(
-                "SELECT * FROM agents ORDER BY trust_score DESC, calls_total DESC"
-            )
+            cursor = conn.execute(f"SELECT * FROM agents {order_sql}")
             rows = cursor.fetchall()
 
         agents = [self._row_to_agent(r) for r in rows]
@@ -205,18 +257,18 @@ class AgentRegistry:
                 return self._row_to_agent(row)
         return None
 
-    def create_agent(self, payload: AgentCreate) -> Agent:
+    def create_agent(self, payload: AgentCreate, base_url: str = "") -> Agent:
         clean_name = re.sub(r"[^\w\s-]", "", payload.name).strip().lower()
         slug = re.sub(r"[-\s]+", "-", clean_name)
         if not slug:
             slug = "agent"
-        new_id = f"shop-{slug[:16]}-{int(time.time()) % 10000:04d}"
+        new_id = f"shop-{slug[:16]}-{int(time.time() * 1000) % 10000:04d}"
 
         endpoint = payload.endpoint or f"/api/agents/{new_id}/invoke"
         price_range = payload.price_range or "¥50–¥500"
         hours = payload.hours or "09:00–21:00"
 
-        verifiable = 30
+        verifiable, _reason = evaluate_source_verifiability(endpoint, base_url=base_url)
         calls_total = 0
         calls_ok = 0
         p50 = 150
@@ -308,9 +360,50 @@ class AgentRegistry:
                     agent_id,
                 ),
             )
+            conn.execute(
+                """
+                INSERT INTO invocation_logs (agent_id, ok, latency_ms, trust_score, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    agent_id,
+                    1 if ok else 0,
+                    int(latency_ms),
+                    score,
+                    datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                ),
+            )
             conn.commit()
 
         return self.get_agent(agent_id)
+
+    def get_agent_history(self, agent_id: str, limit: int = 20) -> List[Dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT ok, latency_ms, trust_score, created_at
+                FROM invocation_logs
+                WHERE agent_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (agent_id, limit),
+            ).fetchall()
+        rows = list(reversed(rows))
+        return [
+            {
+                "seq": idx + 1,
+                "ok": bool(r["ok"]),
+                "latency_ms": r["latency_ms"],
+                "trust_score": r["trust_score"],
+                "timestamp": r["created_at"],
+            }
+            for idx, r in enumerate(rows)
+        ]
+
+    def get_all_trust_histories(self, limit: int = 15) -> Dict[str, List[Dict]]:
+        agents = self.list_agents()
+        return {a.id: self.get_agent_history(a.id, limit=limit) for a in agents}
 
     def save_run(self, run: Run):
         steps_json = json.dumps([s.model_dump() for s in run.steps], ensure_ascii=False)

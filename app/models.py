@@ -78,6 +78,22 @@ class InvokeResponse(BaseModel):
     error: Optional[str] = None
 
 
+class CrossInvokeRequest(BaseModel):
+    endpoint: str
+    agent_id: str = "external-agent"
+    capability: str
+    params: Dict[str, Any] = Field(default_factory=dict)
+    source_site: Optional[str] = None
+
+
+class InvocationHistoryPoint(BaseModel):
+    seq: int
+    ok: bool
+    latency_ms: int
+    trust_score: int
+    timestamp: str
+
+
 class RunStep(BaseModel):
     step: int
     agent_id: str

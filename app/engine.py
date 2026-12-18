@@ -1,9 +1,11 @@
 """Local deterministic rule engine for AgentBazaar capabilities and multi-agent scenarios."""
 
+import concurrent.futures
 import datetime
 import hashlib
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from app.manifest import invoke_remote_endpoint
 from app.models import Agent, Run, RunStep
 
 
@@ -67,7 +69,7 @@ def _derive_price_from_item(agent: Agent, item: str) -> int:
 def execute_agent_capability(
     agent: Agent, capability: str, params: Dict[str, Any]
 ) -> Tuple[bool, int, Optional[Dict[str, Any]], Optional[str]]:
-    """Execute a single capability on an agent using local deterministic rule engine.
+    """Execute a single capability on an agent using local rule engine or remote HTTP endpoint.
 
     Returns: (ok, latency_ms, result, error)
     """
@@ -80,6 +82,23 @@ def execute_agent_capability(
             elapsed_ms,
             None,
             f"Capability '{capability}' is not supported by agent '{agent.id}' (Available: {agent.capabilities})",
+        )
+
+    # Forward to external HTTP endpoint if agent is hosted externally
+    ep = (agent.endpoint or "").strip()
+    local_suffix = f"/api/agents/{agent.id}/invoke"
+    if ep.startswith(("http://", "https://")) and not ep.endswith(local_suffix):
+        remote_res = invoke_remote_endpoint(
+            endpoint=ep,
+            capability=capability,
+            params=params,
+            agent_id=agent.id,
+        )
+        return (
+            bool(remote_res.get("ok")),
+            int(remote_res.get("latency_ms", 0)),
+            remote_res.get("result"),
+            remote_res.get("error"),
         )
 
     try:
@@ -210,9 +229,10 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         )
         step_num += 1
 
-        # Step 2..N: Verify trust and invoke quote for top merchants
-        quotes = []
-        for ag in agents[:4]:  # Top 4 merchants
+        # Step 2: Verify trust for top merchants and skip low-trust (<50) nodes
+        candidates = agents[:4]
+        trusted_candidates: List[Agent] = []
+        for ag in candidates:
             t_score = ag.trust_score
             ver_status = "verified" if t_score >= 80 else ("warning" if t_score < 50 else "standard")
             steps.append(
@@ -220,9 +240,13 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     step=step_num,
                     agent_id=ag.id,
                     action="verify_trust",
-                    status="success",
+                    status="success" if t_score >= 50 else "failed",
                     detail={
-                        "message": f"验证商家 '{ag.name}' ({ag.id}) 的信任分",
+                        "message": (
+                            f"验证商家 '{ag.name}' ({ag.id}) 的信任分：{t_score}"
+                            if t_score >= 50
+                            else f"⚠️ 商家 '{ag.name}' ({ag.id}) 信任分过低 ({t_score} < 50)，已触发风控拦截"
+                        ),
                         "trust_score": t_score,
                         "verifiable": ag.trust_breakdown.verifiable,
                         "success_rate": ag.trust_breakdown.success_rate,
@@ -234,12 +258,35 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 )
             )
             step_num += 1
+            if t_score >= 50:
+                trusted_candidates.append(ag)
 
-            ok, lat, res, err = execute_agent_capability(
-                ag, "price.quote", {"item": item, "quantity": quantity}
-            )
+        # Fallback only if every candidate was below threshold
+        invoke_targets = trusted_candidates if trusted_candidates else candidates[:3]
+
+        # Step 3: Invoke price.quote across selected merchants IN PARALLEL
+        quotes = []
+        parallel_results = []
+        if invoke_targets:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(invoke_targets)) as pool:
+                future_map = {
+                    pool.submit(
+                        execute_agent_capability,
+                        ag,
+                        "price.quote",
+                        {"item": item, "quantity": quantity},
+                    ): ag
+                    for ag in invoke_targets
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    ag = future_map[fut]
+                    ok, lat, res, err = fut.result()
+                    parallel_results.append((ag, ok, lat, res, err))
+
+        for ag, ok, lat, res, err in parallel_results:
             registry.record_invocation(ag.id, ok, lat)
-
+            if ok and isinstance(res, dict) and "source_site" not in res:
+                res["source_site"] = "local-agentbazaar"
             steps.append(
                 RunStep(
                     step=step_num,

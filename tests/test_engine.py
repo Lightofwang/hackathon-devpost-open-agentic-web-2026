@@ -1,8 +1,10 @@
 """Unit tests for local deterministic rule engine in AgentBazaar."""
 
+import os
+import tempfile
 import unittest
 from app.engine import execute_agent_capability, run_orchestration
-from app.models import Agent, TrustBreakdown
+from app.models import Agent, AgentCreate, TrustBreakdown
 from app.registry import AgentRegistry
 
 
@@ -96,6 +98,31 @@ class TestRuleEngine(unittest.TestCase):
         self.assertIn("best_quote", run.result)
         self.assertIn("all_quotes", run.result)
         self.assertGreater(len(run.result["all_quotes"]), 0)
+
+    def test_compare_price_skips_low_trust_and_runs_parallel(self):
+        """Low-trust agents (<50) should be blocked by verify_trust when verified agents exist."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "engine_test.db"))
+            bad = reg.create_agent(
+                AgentCreate(
+                    name="Flaky Unverified Node",
+                    description="Low trust test node",
+                    capabilities=["price.quote"],
+                    endpoint="http://127.0.0.1:59996/invoke",
+                ),
+                base_url="http://localhost:8000",
+            )
+            # Drive its trust score below 50 via failed high-latency invocations
+            for _ in range(5):
+                reg.record_invocation(bad.id, ok=False, latency_ms=2500)
+            bad_updated = reg.get_agent(bad.id)
+            self.assertLess(bad_updated.trust_score, 50)
+
+            run = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 1})
+            self.assertEqual(run.status, "completed")
+            invoked_ids = [s.agent_id for s in run.steps if s.action == "invoke_quote"]
+            self.assertNotIn(bad.id, invoked_ids)
+            self.assertGreaterEqual(len(invoked_ids), 2)
 
 
 if __name__ == "__main__":

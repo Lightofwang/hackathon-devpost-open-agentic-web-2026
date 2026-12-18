@@ -5,7 +5,27 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688.svg)](https://fastapi.tiangolo.com)
 [![Zero-Paid-API](https://img.shields.io/badge/Zero--Paid--API-100%25%20Offline%20Ready-success.svg)](#零付费本地引擎与-byo-llm)
-[![Tests](https://img.shields.io/badge/Tests-19%20Passed-brightgreen.svg)](#自动化测试与验证)
+[![Tests](https://img.shields.io/badge/Tests-26%20Passed-brightgreen.svg)](#自动化测试-automated-testing)
+[![Coverage](https://img.shields.io/badge/Spec%20Coverage-100%25%20Audited-1e4d3a.svg)](COVERAGE.md)
+[![Judges](https://img.shields.io/badge/Judges-Quickstart%20Guide-d97706.svg)](JUDGES.md)
+
+---
+
+## 📊 对照实验核心结果 (Controlled Experiment Benchmark)
+
+在相同 30 项多智能体协作任务（10 项比价 + 10 项订单追踪 + 10 项服务预约）与相同 9 个智能体生态（6 个已验真本地商家 + 3 个真实 HTTP 降级/未验真外部节点）上，对比**无信任排序串行基线 (Baseline)** 与 **AgentBazaar（三维信任排序 + 并行调度）**：
+
+| 指标 (Metric) | Baseline（无信任排序串行） | AgentBazaar（信任过滤 + 并行） | 实测变化 |
+|---|---:|---:|---|
+| 任务完成率 (Task Success Rate) | 86.7% (26/30) | **100.0% (30/30)** | **+13.3 pp** |
+| 单次调用错误率 (Invocation Error Rate) | 20.0% (10/50) | **0.0% (0/70)** | **-20.0 pp** |
+| 劣质/未验真节点命中率 (Degraded Node Hits) | 36.0% (18/50) | **0.0% (0/70)** | **-36.0 pp** |
+| 平均端到端耗时 (Mean Latency) | 344.1 ms | **115.6 ms** | **2.98× faster** |
+| 中位耗时 (p50 Latency) | 182.2 ms | **114.9 ms** | **-36.9%** |
+| 比价平均最优总价 (Avg Best Quote) | ¥194.4 | **¥183.9** | **省 5.4%** |
+| 付费 API 成本 (Paid API Cost) | $0.00 | **$0.00** | 零外部付费 |
+
+> **方法说明与诚实披露 (Method & Limitations):** 可通过 `python3 experiment.py` 一键复现（结果写入 [`experiment_results.json`](experiment_results.json)）。实验在隔离的临时 SQLite 数据库运行，3 个劣质节点为本地 `ThreadingHTTPServer` 真实 HTTP 端点（分别模拟 70% 502 超时、650ms 50% 503 过载与 80% 签名拒绝）。AgentBazaar 通过 `evaluate_source_verifiability` 在首次发现阶段即识别出这 3 个端点缺乏有效 `/.well-known/agent-network.json` 验真（初始信任分 73 < 已验真商家 84–95），从而实现 0 命中。**局限性披露：** (1) 6 个种子商家由本地确定性规则引擎模拟，非真实商家 ERP；(2) 若一个**已通过域名验真**的高分节点在运行期突然宕机，仍需经历 1–3 次失败调用使 `calls_ok / calls_total` 下降后才会触发 `<50` 信任拦截；(3) `compare-price` 并行查询最多 4 个节点（总请求数 70 次 vs 基线 50 次），以更高扇出换取更低端到端延迟与更优价格。
 
 ---
 
@@ -133,10 +153,19 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖范围包括：
-1. **信任评分单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零) 及边界截断；
-2. **规则引擎确定性测试 (`test_engine.py`)**：验证同商品重复调用的幂等性、确定性库存派生、预约数字通行证及非法能力校验；
-3. **API 端点集成测试 (`test_api.py`)**：使用 FastAPI TestClient 全流程覆盖健康检查、注册、试调用、Manifest 导出、跨站发现与协作场景。
+测试覆盖范围包括（共 26 项）：
+1. **信任评分与来源验真单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零)、边界截断、Manifest SHA-256 签名防篡改、外部未验真端点降分及调用历史轨迹记录；
+2. **规则引擎与并发调度测试 (`test_engine.py`)**：验证同商品重复调用的幂等性、确定性库存派生、预约数字通行证、非法能力校验及比价场景下的并发调用与低信任节点 (`<50`) 拦截；
+3. **API 端点与前端完整性集成测试 (`test_api.py`)**：使用 FastAPI TestClient 全流程覆盖健康检查、注册、排序检索、试调用、Manifest 签名校验、信任历史曲线、一键生成 Partner Site B 跨站发现与调用、协作场景及零 CDN 前端组件校验。
+
+---
+
+## 📚 评审与审计文档 (Documentation)
+
+- [JUDGES.md](JUDGES.md) — 评委快速通道（零配置演示路径、一键启动、实验复现）
+- [COVERAGE.md](COVERAGE.md) — 规格说明书逐条覆盖率审计报告（0 未完成项）
+- [experiment.py](experiment.py) — 对照实验脚本（产出 [`experiment_results.json`](experiment_results.json)）
+- [RESULT.md](RESULT.md) — 实施与验收结果报告
 
 ---
 

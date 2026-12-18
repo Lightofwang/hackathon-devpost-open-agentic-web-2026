@@ -1,13 +1,43 @@
 """Manifest generation conforming to Open Agentic Web specification and external discovery."""
 
+import hashlib
 import json
+import time
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from app.models import Agent
 
 
-def generate_agent_network_manifest(agents: List[Agent], base_url: str = "") -> Dict[str, Any]:
+def compute_manifest_signature(
+    network: str, version: str, agent_entries: List[Dict[str, Any]]
+) -> str:
+    """Compute a deterministic SHA-256 canonical integrity signature for a manifest."""
+    canonical_agents = [
+        {
+            "id": a.get("id", ""),
+            "capabilities": sorted(a.get("capabilities", [])),
+            "endpoint": a.get("endpoint", ""),
+        }
+        for a in sorted(agent_entries, key=lambda x: str(x.get("id", "")))
+    ]
+    payload = json.dumps(
+        {"network": network, "version": version, "agents": canonical_agents},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def generate_agent_network_manifest(
+    agents: List[Agent],
+    base_url: str = "",
+    network_name: str = "agentbazaar",
+    site_name: str = "AgentBazaar Open Registry",
+    site_description: str = "Open Agentic Web directory and trust registry for merchant and autonomous agents",
+) -> Dict[str, Any]:
     """Generate Open Agentic Web compliant manifest at /.well-known/agent-network.json."""
     agent_manifests = []
     for a in agents:
@@ -32,29 +62,88 @@ def generate_agent_network_manifest(agents: List[Agent], base_url: str = "") -> 
             }
         )
 
+    signature = compute_manifest_signature(network_name, "0.1", agent_manifests)
+
     return {
-        "network": "agentbazaar",
+        "network": network_name,
         "version": "0.1",
-        "name": "AgentBazaar Open Registry",
-        "description": "Open Agentic Web directory and trust registry for merchant and autonomous agents",
+        "name": site_name,
+        "description": site_description,
         "protocol": "open-agentic-web",
         "protocol_version": "0.1.0",
+        "source_domain": urllib.parse.urlparse(base_url).netloc if base_url else "localhost",
+        "signature_alg": "sha256-canonical-v1",
+        "signature": signature,
         "agents": agent_manifests,
     }
 
 
-def fetch_and_discover(url: str) -> Dict[str, Any]:
-    """Fetch and parse external site's agent-network.json manifest."""
+def _resolve_manifest_url(url: str) -> Tuple[str, str]:
+    """Resolve an input site URL to its agent-network.json manifest URL and origin."""
     raw_url = url.strip()
     if not raw_url.startswith(("http://", "https://")):
         raw_url = f"http://{raw_url}"
 
     parsed = urllib.parse.urlparse(raw_url)
-    # If path doesn't point to a json file, append /.well-known/agent-network.json
-    if not parsed.path or parsed.path == "/":
-        target_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/agent-network.json"
-    else:
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+
+    if parsed.path.endswith(".json"):
         target_url = raw_url
+    else:
+        base_path = parsed.path.rstrip("/")
+        target_url = f"{origin}{base_path}/.well-known/agent-network.json"
+    return target_url, origin
+
+
+def evaluate_source_verifiability(endpoint: str, base_url: str = "") -> Tuple[int, str]:
+    """Evaluate verifiable trust component (0-30) from manifest signature & domain consistency.
+
+    Returns (score, verification_reason).
+    """
+    ep = (endpoint or "").strip()
+    if not ep:
+        return 0, "missing_endpoint"
+
+    # Relative local endpoints published directly on this node's /.well-known/agent-network.json
+    if ep.startswith("/"):
+        return 30, "verified_local_manifest"
+
+    parsed = urllib.parse.urlparse(ep)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return 0, "invalid_endpoint_url"
+
+    base_netloc = urllib.parse.urlparse(base_url).netloc if base_url else ""
+    if base_netloc and parsed.netloc == base_netloc:
+        return 30, "verified_same_origin"
+
+    # External endpoint: check whether its domain publishes a matching /.well-known/agent-network.json
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    manifest_res = fetch_and_discover(origin, timeout=2.5)
+    if not manifest_res.get("ok"):
+        return 8, "unverified_external_domain"
+
+    matched = any(
+        a.get("endpoint") == ep or a.get("endpoint", "").rstrip("/") == ep.rstrip("/")
+        for a in manifest_res.get("agents", [])
+    )
+    if matched and manifest_res.get("signature_valid", True):
+        return (30 if parsed.scheme == "https" else 26), "verified_external_manifest"
+    if matched:
+        return 18, "external_signature_unverified"
+    return 14, "domain_manifest_mismatch"
+
+
+def fetch_and_discover(url: str, timeout: float = 10.0) -> Dict[str, Any]:
+    """Fetch and parse external site's agent-network.json manifest."""
+    target_url, origin = _resolve_manifest_url(url)
+    parsed_target = urllib.parse.urlparse(target_url)
+    # Derive site base path (strip /.well-known/agent-network.json if present)
+    site_base = target_url
+    if site_base.endswith("/.well-known/agent-network.json"):
+        site_base = site_base[: -len("/.well-known/agent-network.json")]
+    source_site = urllib.parse.urlparse(site_base).netloc + (
+        urllib.parse.urlparse(site_base).path.rstrip("/")
+    )
 
     req = urllib.request.Request(
         target_url,
@@ -65,7 +154,7 @@ def fetch_and_discover(url: str) -> Dict[str, Any]:
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             if response.status != 200:
                 return {
                     "ok": False,
@@ -76,22 +165,116 @@ def fetch_and_discover(url: str) -> Dict[str, Any]:
             body = response.read().decode(charset)
             data = json.loads(body)
 
-            # Validate basic manifest structure
-            agents = data.get("agents", [])
+            raw_agents = data.get("agents", [])
             network = data.get("network", "unknown")
+            version = data.get("version", "0.1")
+
+            # Verify manifest signature if provided
+            sig = data.get("signature")
+            signature_valid: Optional[bool] = None
+            if isinstance(sig, str) and sig.startswith("sha256:"):
+                expected = compute_manifest_signature(network, version, raw_agents)
+                signature_valid = sig == expected
+
+            normalized_agents = []
+            for ag in raw_agents:
+                ag_copy = dict(ag)
+                ep = str(ag_copy.get("endpoint", ""))
+                if ep.startswith("/"):
+                    ag_copy["endpoint"] = f"{origin}{ep}"
+                elif ep and not ep.startswith(("http://", "https://")):
+                    ag_copy["endpoint"] = f"{site_base.rstrip('/')}/{ep.lstrip('/')}"
+                ag_copy["source_site"] = source_site or parsed_target.netloc
+                normalized_agents.append(ag_copy)
+
             return {
                 "ok": True,
                 "url": target_url,
+                "source_site": source_site or parsed_target.netloc,
                 "network": network,
-                "version": data.get("version", "0.1"),
+                "version": version,
                 "name": data.get("name", "External Agentic Site"),
                 "description": data.get("description", ""),
-                "agents_count": len(agents),
-                "agents": agents,
+                "signature": sig,
+                "signature_valid": signature_valid,
+                "agents_count": len(normalized_agents),
+                "agents": normalized_agents,
             }
     except Exception as e:
         return {
             "ok": False,
             "url": target_url,
             "error": f"Failed to discover manifest: {str(e)}",
+        }
+
+
+def invoke_remote_endpoint(
+    endpoint: str,
+    capability: str,
+    params: Dict[str, Any],
+    agent_id: str = "external-agent",
+    source_site: Optional[str] = None,
+    timeout: float = 10.0,
+) -> Dict[str, Any]:
+    """Invoke a remote Open Agentic Web agent capability endpoint via HTTP POST."""
+    raw_ep = (endpoint or "").strip()
+    parsed = urllib.parse.urlparse(raw_ep)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return {
+            "agent_id": agent_id,
+            "capability": capability,
+            "source_site": source_site or "invalid",
+            "endpoint": raw_ep,
+            "ok": False,
+            "latency_ms": 0,
+            "result": None,
+            "error": f"Invalid remote endpoint URL: '{raw_ep}'",
+        }
+
+    resolved_source = source_site or parsed.netloc
+    payload_bytes = json.dumps(
+        {"capability": capability, "params": params}, ensure_ascii=False
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        raw_ep,
+        data=payload_bytes,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "User-Agent": "AgentBazaar-Client/0.1.0",
+        },
+    )
+
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            charset = resp.headers.get_content_charset() or "utf-8"
+            data = json.loads(resp.read().decode(charset))
+            result = data.get("result", data)
+            if isinstance(result, dict) and "source_site" not in result:
+                result["source_site"] = resolved_source
+            return {
+                "agent_id": data.get("agent_id", agent_id),
+                "capability": data.get("capability", capability),
+                "source_site": resolved_source,
+                "endpoint": raw_ep,
+                "ok": bool(data.get("ok", True)),
+                "latency_ms": data.get("latency_ms", elapsed_ms),
+                "result": result,
+                "error": data.get("error"),
+            }
+    except Exception as e:
+        elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return {
+            "agent_id": agent_id,
+            "capability": capability,
+            "source_site": resolved_source,
+            "endpoint": raw_ep,
+            "ok": False,
+            "latency_ms": elapsed_ms,
+            "result": None,
+            "error": f"Cross-site invocation failed: {str(e)}",
         }

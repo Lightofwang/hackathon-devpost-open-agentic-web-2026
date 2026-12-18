@@ -79,26 +79,44 @@
         </div>
       </div>
 
-      <!-- Marketplace Controls: Filter & Search -->
-      <div class="market-bar">
-        <div class="search-box">
-          <span class="search-icon">🔍</span>
-          <input type="text" id="market-search-input" placeholder="按商家名称、商品、能力关键词搜索..." oninput="app.onSearchInput(this.value)">
-        </div>
+      <!-- Marketplace: Left Filter Sidebar + Right Agent Cards Wall -->
+      <div class="market-layout">
+        <aside class="market-sidebar">
+          <div>
+            <div class="sidebar-block-title">关键词检索</div>
+            <div class="search-box">
+              <span class="search-icon">🔍</span>
+              <input type="text" id="market-search-input" placeholder="商家名称、商品、能力..." oninput="app.onSearchInput(this.value)">
+            </div>
+          </div>
 
-        <div class="capability-filters" id="capability-pills">
-          <button class="filter-pill active" onclick="app.filterByCapability('')">全部能力</button>
-          <button class="filter-pill" onclick="app.filterByCapability('price.quote')">💰 报价 (price.quote)</button>
-          <button class="filter-pill" onclick="app.filterByCapability('stock.check')">📦 库存 (stock.check)</button>
-          <button class="filter-pill" onclick="app.filterByCapability('order.status')">🚚 订单 (order.status)</button>
-          <button class="filter-pill" onclick="app.filterByCapability('appointment.book')">📅 预约 (appointment.book)</button>
-        </div>
-      </div>
+          <div>
+            <div class="sidebar-block-title">按能力筛选</div>
+            <div class="capability-filters" id="capability-pills">
+              <button class="filter-pill active" onclick="app.filterByCapability('')">全部能力</button>
+              <button class="filter-pill" onclick="app.filterByCapability('price.quote')">💰 报价 (price.quote)</button>
+              <button class="filter-pill" onclick="app.filterByCapability('stock.check')">📦 库存 (stock.check)</button>
+              <button class="filter-pill" onclick="app.filterByCapability('order.status')">🚚 订单 (order.status)</button>
+              <button class="filter-pill" onclick="app.filterByCapability('appointment.book')">📅 预约 (appointment.book)</button>
+            </div>
+          </div>
 
-      <!-- Agent Cards Grid -->
-      <div class="agent-grid" id="agents-container">
-        <!-- Rendered dynamically -->
-        <div class="loading-spinner">正在加载智能体清单...</div>
+          <div>
+            <div class="sidebar-block-title">排序方式</div>
+            <select id="market-sort-select" class="form-input" onchange="app.onSortChange(this.value)">
+              <option value="trust_score">🛡️ 信任分由高到低</option>
+              <option value="latency">⚡ p50 延迟由低到高</option>
+              <option value="calls">📊 调用次数由高到低</option>
+              <option value="trust_asc">⚠️ 信任分由低到高（风控检查）</option>
+            </select>
+          </div>
+        </aside>
+
+        <!-- Agent Cards Grid -->
+        <div class="agent-grid" id="agents-container">
+          <!-- Rendered dynamically -->
+          <div class="loading-spinner">正在加载智能体清单...</div>
+        </div>
       </div>
     </section>
 
@@ -127,8 +145,23 @@
         <div class="play-col input-panel">
           <div class="panel-card">
             <h3 class="panel-title">
-              <span class="icon">📝</span> 场景输入配置
+              <span class="icon">📝</span> 场景输入与 Manifest 来源
             </h3>
+
+            <div class="form-group">
+              <label>Manifest 发现地址 (本地或外部站点 URL)</label>
+              <div class="manifest-source-row">
+                <input type="text" id="play-manifest-url" class="form-input" value="/.well-known/agent-network.json" placeholder="/.well-known/agent-network.json 或外部站点 URL">
+                <button type="button" class="btn btn-outline btn-sm" onclick="app.resetPlayManifestUrl()">本站</button>
+              </div>
+            </div>
+
+            <div class="nl-intent-box">
+              <label style="font-size:0.825rem; font-weight:600; display:block; margin-bottom:0.35rem;">
+                自然语言指令（可选，配置 BYO LLM 后由大模型理解并生成回复）
+              </label>
+              <input type="text" id="play-nl-input" class="form-input" placeholder="例：帮我比价 2 份西湖龙井 250g，找最便宜的商家">
+            </div>
             
             <div id="scenario-form-container">
               <!-- Rendered depending on scenario -->
@@ -153,6 +186,27 @@
                 <button class="btn btn-outline" id="btn-run-takeover" onclick="app.takeoverRun()" disabled>
                   <span>🕹️</span> 人类接管
                 </button>
+              </div>
+            </div>
+
+            <!-- Inline Human Takeover Intervention Panel -->
+            <div class="takeover-panel" id="takeover-panel" style="display:none;">
+              <h4>🕹️ 人类接管控制台（修改当前参数 / 选择参与节点）</h4>
+              <div class="form-group">
+                <label>覆盖调用参数 (JSON)</label>
+                <input type="text" id="takeover-params-input" class="form-input">
+              </div>
+              <div class="form-group">
+                <label>勾选允许调用的智能体节点</label>
+                <div class="takeover-agent-list" id="takeover-agent-list"></div>
+              </div>
+              <div class="form-group">
+                <label>人工批注 / 接管说明</label>
+                <input type="text" id="takeover-note-input" class="form-input" placeholder="例：已人工核验参数并跳过低信任节点">
+              </div>
+              <div class="form-actions-inline">
+                <button type="button" class="btn btn-primary btn-sm" onclick="app.applyTakeoverAndResume()">应用修改并继续</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="app.applyTakeoverAndStep()">应用并单步执行</button>
               </div>
             </div>
 
@@ -254,6 +308,37 @@
         </div>
       </div>
 
+      <!-- Pure CSS/SVG Historical Call Statistics Curve -->
+      <div class="trust-charts-card" id="trust-charts-card">
+        <div class="trust-charts-header">
+          <div>
+            <h3 class="panel-title" style="margin-bottom:0.15rem;"><span class="icon">📉</span> 历史调用统计与信任曲线（纯 SVG 实时绘制）</h3>
+            <p class="small-text" style="margin-bottom:0;">基于每次真实调用日志动态更新，无外部图表库依赖</p>
+          </div>
+          <select id="trust-chart-agent-select" class="form-input" style="max-width:260px;" onchange="app.renderTrustHistoryCharts()">
+            <option value="__all__">全部智能体综合均值</option>
+          </select>
+        </div>
+
+        <div class="trust-charts-grid">
+          <div class="svg-chart-box">
+            <div class="svg-chart-title">
+              <span>信任分变化曲线 (0–100)</span>
+              <span class="mono-meta" id="chart-trust-summary">—</span>
+            </div>
+            <svg id="svg-trust-chart" viewBox="0 0 420 170" preserveAspectRatio="none"></svg>
+          </div>
+
+          <div class="svg-chart-box">
+            <div class="svg-chart-title">
+              <span>历史响应延迟 (ms) 与调用成败</span>
+              <span class="mono-meta" id="chart-latency-summary">—</span>
+            </div>
+            <svg id="svg-latency-chart" viewBox="0 0 420 170" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+      </div>
+
       <div class="trust-table-card">
         <table class="trust-table">
           <thead>
@@ -284,16 +369,37 @@
       </div>
 
       <div class="cross-site-card">
+        <div class="partner-generator-box">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.75rem;">
+            <div>
+              <strong>🧪 评委一键复现：生成可被调用的演示端点 (Partner Site B)</strong>
+              <p style="font-size:0.82rem; color:var(--text-muted); margin-top:0.2rem;">
+                一键创建一个独立的开放智能体站点 B（拥有独立 <code>/.well-known/agent-network.json</code> 与可调用端点），用于复现跨站发现与跨站比价。
+              </p>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btn-gen-partner" onclick="app.generateDemoPartner()">
+              <span>⚡</span> 一键生成演示端点
+            </button>
+          </div>
+          <div id="demo-partner-info" class="partner-meta-grid" style="display:none;"></div>
+        </div>
+
         <div class="cross-site-input-row">
-          <input type="text" id="cross-site-url" class="form-input" placeholder="输入外部站点 URL，如 http://localhost:8000 或 https://example-agent.com" value="http://localhost:8000">
+          <input type="text" id="cross-site-url" class="form-input" placeholder="输入外部站点 URL，如 http://localhost:8000 或生成的 Partner Site URL" value="http://localhost:8000">
           <button class="btn btn-primary" onclick="app.discoverExternalSite()">
             <span>🌐</span> 抓取并解析 Manifest
           </button>
+          <button class="btn btn-outline" id="btn-cross-compare" onclick="app.runCrossSiteCompare()" disabled>
+            <span>🔄</span> A+B 跨站联合比价
+          </button>
         </div>
+
+        <div id="cross-site-invoke-output" class="mt-3" style="display:none;"></div>
+        <div id="cross-site-compare-output" class="mt-3" style="display:none;"></div>
 
         <div id="cross-site-results" class="mt-4">
           <div class="placeholder-tip">
-            提示：可直接点击上方按钮抓取当前本站，验证 Open Agentic Web 规范解析；或填入同局域网/互联网上的任意兼容站点。
+            提示：可先点击上方“⚡ 一键生成演示端点”创建 B 站节点并自动填充 URL，再点击“🌐 抓取并解析 Manifest”和“🔄 A+B 跨站联合比价”。
           </div>
         </div>
       </div>
@@ -529,6 +635,28 @@
             </div>
             <pre class="json-code" id="invoke-result-json"></pre>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Low-Trust Risk Warning -->
+  <div class="modal-backdrop" id="modal-risk-warning">
+    <div class="modal-box" style="max-width:480px;">
+      <div class="modal-header" style="background:#fef2f2; border-bottom-color:#fecaca;">
+        <h3 style="color:#991b1b;">⚠️ 低信任分智能体风险提示</h3>
+        <button class="modal-close" onclick="app.resolveRiskWarning(false)">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="risk-warning-banner" id="risk-warning-detail">
+          该智能体当前信任分较低或来源尚未通过完全验证，继续调用可能面临报价失真、超时或失败风险。
+        </div>
+        <p style="font-size:0.85rem; color:var(--text-muted); margin-bottom:1rem;">
+          建议优先选择信任分 ≥ 80 且已完成 Manifest 验真的节点；若确认需要测试该节点，请点击下方“确认继续调用”。
+        </p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" onclick="app.resolveRiskWarning(false)">取消调用</button>
+          <button type="button" class="btn btn-danger" onclick="app.resolveRiskWarning(true)">确认继续调用</button>
         </div>
       </div>
     </div>

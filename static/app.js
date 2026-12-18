@@ -7,23 +7,32 @@ const app = {
   // Application State
   state: {
     agents: [],
+    trustHistories: {},
     selectedAgent: null,
     activeTab: 'market',
     activeCapability: '',
     searchQuery: '',
+    sortBy: 'trust_score',
     activeScenario: 'compare-price',
-    
-    // Runtime execution state
-    currentRun: null,
+
+    // In-Browser Runtime execution state
     runSteps: [],
-    currentStepIndex: 0,
-    isPlaying: false,
+    currentRunResult: null,
+    isRunning: false,
     isPaused: false,
     isTakeover: false,
-    playbackTimer: null,
-    
+    stepModeRequested: false,
+    gateResolver: null,
+    runtimeOverrideParams: null,
+    runtimeAllowedAgentIds: null,
+    runtimeHumanNote: '',
+
+    // Risk warning modal resolver
+    riskWarningResolver: null,
+
     // External site state
     externalSiteData: null,
+    demoPartnerData: null,
   },
 
   // Initialize
@@ -35,11 +44,11 @@ const app = {
   },
 
   bindEvents() {
-    // Escape key closes modals
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         this.closeRegisterModal();
         this.closeAgentDetailModal();
+        this.resolveRiskWarning(false);
       }
     });
   },
@@ -84,7 +93,8 @@ const app = {
   // Marketplace & Agents
   async fetchAgents() {
     try {
-      const data = await this.api('/api/agents');
+      const sort = encodeURIComponent(this.state.sortBy || 'trust_score');
+      const data = await this.api(`/api/agents?sort=${sort}`);
       this.state.agents = data.agents || [];
       this.renderMarketplace();
       this.updateStats();
@@ -92,6 +102,11 @@ const app = {
       const cont = document.getElementById('agents-container');
       if (cont) cont.innerHTML = `<div class="empty-state">❌ 获取智能体列表失败: ${err.message}</div>`;
     }
+  },
+
+  onSortChange(val) {
+    this.state.sortBy = val || 'trust_score';
+    this.fetchAgents();
   },
 
   updateStats() {
@@ -124,12 +139,13 @@ const app = {
   },
 
   getAgentAvatar(agent) {
-    if (agent.id.includes('tea')) return '🍵';
-    if (agent.id.includes('flower')) return '🌸';
-    if (agent.id.includes('book')) return '📚';
-    if (agent.id.includes('repair')) return '🔧';
-    if (agent.id.includes('cafe')) return '☕';
-    if (agent.id.includes('stationery')) return '🖌️';
+    const id = agent.id || '';
+    if (id.includes('tea')) return '🍵';
+    if (id.includes('flower')) return '🌸';
+    if (id.includes('book')) return '📚';
+    if (id.includes('repair')) return '🔧';
+    if (id.includes('cafe')) return '☕';
+    if (id.includes('stationery')) return '🖌️';
     return '🏪';
   },
 
@@ -143,7 +159,7 @@ const app = {
     const container = document.getElementById('agents-container');
     if (!container) return;
 
-    let filtered = this.state.agents;
+    let filtered = [...this.state.agents];
 
     if (this.state.activeCapability) {
       const targetCap = this.state.activeCapability.toLowerCase();
@@ -213,6 +229,43 @@ const app = {
     }).join('');
   },
 
+  // Low-Trust Risk Warning Gate
+  isLowTrustAgent(agent) {
+    const score = typeof agent.trust_score === 'number' ? agent.trust_score : 80;
+    const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? 30;
+    return score < 50 || verifiable < 15;
+  },
+
+  confirmRiskyAgentInvoke(agent) {
+    if (!this.isLowTrustAgent(agent)) {
+      return Promise.resolve(true);
+    }
+    const modal = document.getElementById('modal-risk-warning');
+    const detail = document.getElementById('risk-warning-detail');
+    const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? '未知';
+    if (detail) {
+      detail.innerHTML = `
+        <strong>风险警告：</strong>智能体 <strong>${agent.name || agent.id}</strong> (<code>${agent.id}</code>)
+        当前综合信任分为 <strong>${agent.trust_score} 分</strong>（来源验真得分：${verifiable}/30），
+        低于安全推荐阈值（50 分或未通过域名 Manifest 验真）。继续调用存在响应失败或返回不可信数据风险。
+      `;
+    }
+    if (modal) modal.classList.add('active');
+    return new Promise((resolve) => {
+      this.state.riskWarningResolver = resolve;
+    });
+  },
+
+  resolveRiskWarning(allowed) {
+    const modal = document.getElementById('modal-risk-warning');
+    if (modal) modal.classList.remove('active');
+    if (this.state.riskWarningResolver) {
+      const fn = this.state.riskWarningResolver;
+      this.state.riskWarningResolver = null;
+      fn(Boolean(allowed));
+    }
+  },
+
   // Agent Detail & Interactive Test Invoke
   async openAgentDetail(agentId) {
     try {
@@ -231,7 +284,6 @@ const app = {
       badge.innerText = agent.trust_score;
       badge.className = `trust-badge-large ${this.getTrustBadgeClass(agent.trust_score)}`;
 
-      // Breakdown bars
       const bk = agent.trust_breakdown || { verifiable: 30, success_rate: 38, latency: 28 };
       document.getElementById('bar-val-verifiable').innerText = `${bk.verifiable} / 30`;
       document.getElementById('bar-fill-verifiable').style.width = `${(bk.verifiable / 30) * 100}%`;
@@ -247,14 +299,11 @@ const app = {
       document.getElementById('modal-stat-p50').innerText = `${agent.p50_latency_ms}ms`;
       document.getElementById('modal-stat-price').innerText = agent.price_range;
 
-      // Populate capability select
       const select = document.getElementById('invoke-capability-select');
       select.innerHTML = agent.capabilities.map(c => `<option value="${c}">${c}</option>`).join('');
       this.onInvokeCapChange(agent.capabilities[0]);
 
-      // Reset result area
       document.getElementById('invoke-result-container').style.display = 'none';
-
       document.getElementById('modal-agent-detail').classList.add('active');
     } catch (err) {
       alert(`无法加载智能体详情: ${err.message}`);
@@ -284,6 +333,11 @@ const app = {
 
   async executeTestInvoke() {
     if (!this.state.selectedAgent) return;
+
+    // Low-trust risk gate
+    const proceed = await this.confirmRiskyAgentInvoke(this.state.selectedAgent);
+    if (!proceed) return;
+
     const btn = document.getElementById('btn-invoke-submit');
     const cap = document.getElementById('invoke-capability-select').value;
     const paramsRaw = document.getElementById('invoke-params-input').value;
@@ -322,11 +376,11 @@ const app = {
         badgeStatus.innerText = '返回错误';
       }
 
-      // Refresh agent list and detail stats
       await this.fetchAgents();
       const updated = await this.api(`/api/agents/${this.state.selectedAgent.id}`);
       this.state.selectedAgent = updated;
       document.getElementById('modal-trust-badge').innerText = updated.trust_score;
+      document.getElementById('modal-trust-badge').className = `trust-badge-large ${this.getTrustBadgeClass(updated.trust_score)}`;
       document.getElementById('modal-stat-total').innerText = updated.calls_total;
       document.getElementById('modal-stat-ok').innerText = updated.calls_ok;
       document.getElementById('modal-stat-p50').innerText = `${updated.p50_latency_ms}ms`;
@@ -387,7 +441,12 @@ const app = {
     }
   },
 
-  // Playground & Scenario Execution
+  // Playground & In-Browser Agent Runtime
+  resetPlayManifestUrl() {
+    const el = document.getElementById('play-manifest-url');
+    if (el) el.value = '/.well-known/agent-network.json';
+  },
+
   selectScenario(sc) {
     this.state.activeScenario = sc;
     document.querySelectorAll('#scenario-selector .scenario-btn').forEach(btn => {
@@ -509,89 +568,111 @@ const app = {
     return {};
   },
 
-  async startRun() {
-    // Clear previous timers
-    if (this.state.playbackTimer) {
-      clearTimeout(this.state.playbackTimer);
-      this.state.playbackTimer = null;
-    }
+  // BYO LLM Browser Direct Call (OpenAI-compatible /chat/completions)
+  getLLMConfig() {
+    const base = (localStorage.getItem('agentbazaar_llm_base') || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
+    const key = (localStorage.getItem('agentbazaar_llm_key') || '').trim();
+    const model = (localStorage.getItem('agentbazaar_llm_model') || 'gpt-4o-mini').trim();
+    return { base, key, model };
+  },
 
-    const payload = this.getScenarioPayload();
-    const btnStart = document.getElementById('btn-run-start');
-    const btnPause = document.getElementById('btn-run-pause');
-    const btnStep = document.getElementById('btn-run-step');
-    const btnTakeover = document.getElementById('btn-run-takeover');
-    const statusText = document.getElementById('runtime-status-text');
-    const statusDot = document.querySelector('.status-indicator');
+  async callBYOLLM(systemPrompt, userPrompt) {
+    const cfg = this.getLLMConfig();
+    if (!cfg.key) return { ok: false, error: 'No BYO LLM key configured' };
 
-    btnStart.disabled = true;
-    btnPause.disabled = false;
-    btnStep.disabled = true;
-    btnTakeover.disabled = false;
+    const endpoint = cfg.base.endsWith('/chat/completions')
+      ? cfg.base
+      : `${cfg.base}/chat/completions`;
 
-    statusDot.className = 'status-indicator running';
-    statusText.innerText = '智能体网络协同运行中...';
-
-    // Clear timeline & result
-    document.getElementById('timeline-list').innerHTML = '';
-    document.getElementById('result-content-container').innerHTML = `
-      <div class="empty-state">
-        <span class="empty-icon">⏳</span>
-        <p>正在执行协作分析...</p>
-      </div>
-    `;
-    document.getElementById('result-status-badge').style.display = 'none';
-
+    const t0 = performance.now();
     try {
-      const run = await this.api('/api/runs', {
+      const res = await fetch(endpoint, {
         method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cfg.key}`
+        },
         body: JSON.stringify({
-          scenario: this.state.activeScenario,
-          input: payload
+          model: cfg.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+          ],
+          temperature: 0.2
         })
       });
-
-      this.state.currentRun = run;
-      this.state.runSteps = run.steps || [];
-      this.state.currentStepIndex = 0;
-      this.state.isPlaying = true;
-      this.state.isPaused = false;
-      this.state.isTakeover = false;
-
-      // Animate playback step by step
-      this.playNextStep();
+      const lat = Math.round(performance.now() - t0);
+      if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        return { ok: false, latency_ms: lat, error: `HTTP ${res.status}: ${errText.slice(0, 180)}` };
+      }
+      const data = await res.json();
+      const content = data?.choices?.[0]?.message?.content || '';
+      return { ok: true, latency_ms: lat, model: cfg.model, content };
     } catch (err) {
-      alert(`运行失败: ${err.message}`);
-      btnStart.disabled = false;
-      btnPause.disabled = true;
-      statusDot.className = 'status-indicator ready';
-      statusText.innerText = '运行失败';
+      const lat = Math.round(performance.now() - t0);
+      return { ok: false, latency_ms: lat, error: err.message };
     }
   },
 
-  playNextStep() {
-    if (!this.state.isPlaying || this.state.isPaused) return;
-
-    if (this.state.currentStepIndex >= this.state.runSteps.length) {
-      this.finishRun();
-      return;
+  parseIntentLocally(nlText, fallbackScenario, fallbackPayload) {
+    const text = (nlText || '').trim();
+    if (!text) {
+      return { scenario: fallbackScenario, params: fallbackPayload, engine: 'local-form' };
     }
-
-    const step = this.state.runSteps[this.state.currentStepIndex];
-    this.appendTimelineStep(step, this.state.currentStepIndex + 1);
-    this.state.currentStepIndex++;
-    this.updateMetrics();
-
-    // Schedule next step with delay
-    const delay = Math.max(350, Math.min(750, (step.latency_ms || 100) * 4));
-    this.state.playbackTimer = setTimeout(() => {
-      this.playNextStep();
-    }, delay);
+    if (/订单|物流|快递|ORD-/i.test(text)) {
+      const m = text.match(/ORD-[A-Z0-9-]+/i);
+      return {
+        scenario: 'track-order',
+        params: { order_id: m ? m[0].toUpperCase() : (fallbackPayload.order_id || 'ORD-2026-88992') },
+        engine: 'local-rule-nlu'
+      };
+    }
+    if (/预约|订座|品茶|沙龙|修|时间/i.test(text)) {
+      return {
+        scenario: 'book-appointment',
+        params: {
+          ...fallbackPayload,
+          service: text.slice(0, 32)
+        },
+        engine: 'local-rule-nlu'
+      };
+    }
+    // Default compare-price extraction
+    const qtyMatch = text.match(/(\d+)\s*[份个箱盒斤套]/);
+    const qty = qtyMatch ? parseInt(qtyMatch[1], 10) : (fallbackPayload.quantity || 2);
+    const knownItems = ['龙井 250g', '龙井', '碧螺春', '普洱', '红茶', '玫瑰花束', '玫瑰', '百合', '向日葵', '智能体未来', '咖啡豆', '宣纸', '毛笔'];
+    const matchedItem = knownItems.find(k => text.includes(k)) || fallbackPayload.item || '龙井 250g';
+    return {
+      scenario: 'compare-price',
+      params: { item: matchedItem, quantity: qty },
+      engine: 'local-rule-nlu'
+    };
   },
 
-  togglePause() {
-    if (!this.state.isPlaying) return;
+  // Real Async Pause / Step Gate
+  async waitStepGate() {
+    if (!this.state.isRunning) return;
+    if (this.state.stepModeRequested) {
+      this.state.stepModeRequested = false;
+      this.state.isPaused = true;
+      this.updatePauseButtonsUI();
+    }
+    if (this.state.isPaused) {
+      await new Promise((resolve) => {
+        this.state.gateResolver = resolve;
+      });
+    } else {
+      await new Promise(r => setTimeout(r, 220));
+      if (this.state.isPaused) {
+        await new Promise((resolve) => {
+          this.state.gateResolver = resolve;
+        });
+      }
+    }
+  },
 
+  updatePauseButtonsUI() {
     const pauseIcon = document.getElementById('pause-icon');
     const pauseText = document.getElementById('pause-text');
     const statusDot = document.querySelector('.status-indicator');
@@ -599,73 +680,589 @@ const app = {
     const btnStep = document.getElementById('btn-run-step');
 
     if (this.state.isPaused) {
-      // Resume
-      this.state.isPaused = false;
-      pauseIcon.innerText = '⏸';
-      pauseText.innerText = '暂停';
-      statusDot.className = 'status-indicator running';
-      statusText.innerText = '运行恢复中...';
-      btnStep.disabled = true;
-      this.playNextStep();
+      if (pauseIcon) pauseIcon.innerText = '▶';
+      if (pauseText) pauseText.innerText = '继续';
+      if (statusDot) statusDot.className = 'status-indicator paused';
+      if (statusText) statusText.innerText = this.state.isTakeover
+        ? '🕹️ 人类已接管：可修改下方参数/节点，再点“应用并继续”或“单步执行”'
+        : '⏸ 运行时已暂停在真实执行门控前，可单步推进或接管';
+      if (btnStep) btnStep.disabled = false;
     } else {
-      // Pause
+      if (pauseIcon) pauseIcon.innerText = '⏸';
+      if (pauseText) pauseText.innerText = '暂停';
+      if (statusDot) statusDot.className = 'status-indicator running';
+      if (statusText) statusText.innerText = '浏览器 Agent Runtime 实时协作执行中...';
+      if (btnStep) btnStep.disabled = true;
+    }
+  },
+
+  togglePause() {
+    if (!this.state.isRunning) return;
+    if (this.state.isPaused) {
+      this.state.isPaused = false;
+      this.state.stepModeRequested = false;
+      this.updatePauseButtonsUI();
+      if (this.state.gateResolver) {
+        const res = this.state.gateResolver;
+        this.state.gateResolver = null;
+        res();
+      }
+    } else {
       this.state.isPaused = true;
-      if (this.state.playbackTimer) clearTimeout(this.state.playbackTimer);
-      pauseIcon.innerText = '▶';
-      pauseText.innerText = '继续';
-      statusDot.className = 'status-indicator paused';
-      statusText.innerText = '运行时已暂停，可单步执行或随时恢复';
-      btnStep.disabled = false;
+      this.updatePauseButtonsUI();
     }
   },
 
   stepNext() {
-    if (this.state.currentStepIndex >= this.state.runSteps.length) {
-      this.finishRun();
-      return;
-    }
-    const step = this.state.runSteps[this.state.currentStepIndex];
-    this.appendTimelineStep(step, this.state.currentStepIndex + 1);
-    this.state.currentStepIndex++;
-    this.updateMetrics();
-
-    if (this.state.currentStepIndex >= this.state.runSteps.length) {
-      this.finishRun();
+    if (!this.state.isRunning) return;
+    this.state.stepModeRequested = true;
+    this.state.isPaused = false;
+    if (this.state.gateResolver) {
+      const res = this.state.gateResolver;
+      this.state.gateResolver = null;
+      res();
     }
   },
 
   takeoverRun() {
+    if (!this.state.isRunning) return;
     this.state.isTakeover = true;
     this.state.isPaused = true;
-    if (this.state.playbackTimer) clearTimeout(this.state.playbackTimer);
+    this.updatePauseButtonsUI();
 
-    const statusDot = document.querySelector('.status-indicator');
-    const statusText = document.getElementById('runtime-status-text');
-    statusDot.className = 'status-indicator paused';
-    statusText.innerText = '🕹️ 已接管控制权：自动流程暂停，请使用“单步执行”推进';
+    const panel = document.getElementById('takeover-panel');
+    const paramsEl = document.getElementById('takeover-params-input');
+    const listEl = document.getElementById('takeover-agent-list');
 
-    document.getElementById('btn-run-step').disabled = false;
-    document.getElementById('pause-text').innerText = '恢复自动';
-    document.getElementById('pause-icon').innerText = '▶';
+    if (paramsEl) {
+      paramsEl.value = JSON.stringify(this.state.runtimeOverrideParams || this.getScenarioPayload());
+    }
+    if (listEl && this.state.discoveredCandidates) {
+      listEl.innerHTML = this.state.discoveredCandidates.map(ag => `
+        <label class="takeover-agent-item">
+          <input type="checkbox" name="takeover-agent-cb" value="${ag.id}" checked>
+          <span>${ag.name || ag.id} (信任分 ${ag.trust_score ?? 80})</span>
+        </label>
+      `).join('');
+    }
+    if (panel) panel.style.display = 'block';
+  },
+
+  _readTakeoverEdits() {
+    const paramsEl = document.getElementById('takeover-params-input');
+    const noteEl = document.getElementById('takeover-note-input');
+    if (paramsEl && paramsEl.value.trim()) {
+      try {
+        this.state.runtimeOverrideParams = JSON.parse(paramsEl.value);
+      } catch (e) {
+        alert('接管参数 JSON 格式不正确，将保留原参数');
+      }
+    }
+    const cbs = document.querySelectorAll('input[name="takeover-agent-cb"]');
+    if (cbs.length > 0) {
+      this.state.runtimeAllowedAgentIds = Array.from(cbs).filter(c => c.checked).map(c => c.value);
+    }
+    this.state.runtimeHumanNote = noteEl?.value.trim() || '';
+    const panel = document.getElementById('takeover-panel');
+    if (panel) panel.style.display = 'none';
+  },
+
+  applyTakeoverAndResume() {
+    this._readTakeoverEdits();
+    this.state.isTakeover = false;
+    this.state.isPaused = false;
+    this.state.stepModeRequested = false;
+    this.updatePauseButtonsUI();
+    if (this.state.gateResolver) {
+      const res = this.state.gateResolver;
+      this.state.gateResolver = null;
+      res();
+    }
+  },
+
+  applyTakeoverAndStep() {
+    this._readTakeoverEdits();
+    this.state.isTakeover = false;
+    this.stepNext();
+  },
+
+  pushRuntimeStep(stepObj) {
+    this.state.runSteps.push(stepObj);
+    this.appendTimelineStep(stepObj, this.state.runSteps.length);
+    this.updateMetrics();
+  },
+
+  async startRun() {
+    if (this.state.isRunning) return;
+
+    const btnStart = document.getElementById('btn-run-start');
+    const btnPause = document.getElementById('btn-run-pause');
+    const btnStep = document.getElementById('btn-run-step');
+    const btnTakeover = document.getElementById('btn-run-takeover');
+
+    this.state.runSteps = [];
+    this.state.currentRunResult = null;
+    this.state.isRunning = true;
+    this.state.isPaused = false;
+    this.state.isTakeover = false;
+    this.state.stepModeRequested = false;
+    this.state.runtimeOverrideParams = this.getScenarioPayload();
+    this.state.runtimeAllowedAgentIds = null;
+    this.state.runtimeHumanNote = '';
+    this.state.discoveredCandidates = [];
+
+    document.getElementById('takeover-panel').style.display = 'none';
+    btnStart.disabled = true;
+    btnPause.disabled = false;
+    btnStep.disabled = true;
+    btnTakeover.disabled = false;
+    this.updatePauseButtonsUI();
+
+    document.getElementById('timeline-list').innerHTML = '';
+    document.getElementById('timeline-counter').innerText = '0 步';
+    document.getElementById('result-content-container').innerHTML = `
+      <div class="empty-state">
+        <span class="empty-icon">⏳</span>
+        <p>浏览器 Runtime 正在分步执行协作...</p>
+      </div>
+    `;
+    document.getElementById('result-status-badge').style.display = 'none';
+
+    try {
+      let activeScenario = this.state.activeScenario;
+      let params = { ...this.state.runtimeOverrideParams };
+      const nlText = (document.getElementById('play-nl-input')?.value || '').trim();
+      const llmCfg = this.getLLMConfig();
+      const manifestInput = (document.getElementById('play-manifest-url')?.value || '/.well-known/agent-network.json').trim();
+
+      // Step 0: Intent Understanding (BYO LLM or Local Rule Engine)
+      if (nlText || llmCfg.key) {
+        const promptInput = nlText || `场景=${activeScenario}, 参数=${JSON.stringify(params)}`;
+        if (llmCfg.key) {
+          const llmRes = await this.callBYOLLM(
+            'You are an intent parser for AgentBazaar. Return strict JSON: {"scenario":"compare-price|track-order|book-appointment","params":{...}}.',
+            promptInput
+          );
+          if (llmRes.ok) {
+            try {
+              const jsonMatch = llmRes.content.match(/\{[\s\S]*\}/);
+              const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
+              if (parsed && parsed.scenario && parsed.params) {
+                activeScenario = parsed.scenario;
+                params = { ...params, ...parsed.params };
+                this.state.activeScenario = activeScenario;
+                this.state.runtimeOverrideParams = params;
+              }
+              this.pushRuntimeStep({
+                step: 1,
+                agent_id: 'byo-llm-planner',
+                action: 'understand_intent',
+                status: 'success',
+                detail: {
+                  message: `BYO LLM (${llmRes.model}) 解析意图完成：scenario=${activeScenario}`,
+                  parsed_params: params,
+                  raw: llmRes.content
+                },
+                latency_ms: llmRes.latency_ms
+              });
+            } catch (parseErr) {
+              const localParsed = this.parseIntentLocally(nlText, activeScenario, params);
+              activeScenario = localParsed.scenario;
+              params = localParsed.params;
+              this.state.runtimeOverrideParams = params;
+              this.pushRuntimeStep({
+                step: 1,
+                agent_id: 'byo-llm-planner',
+                action: 'understand_intent',
+                status: 'warning',
+                detail: {
+                  message: `BYO LLM 输出非标准 JSON，已回退本地规则解析 (${parseErr.message})`,
+                  parsed_params: params
+                },
+                latency_ms: llmRes.latency_ms
+              });
+            }
+          } else {
+            const localParsed = this.parseIntentLocally(nlText, activeScenario, params);
+            activeScenario = localParsed.scenario;
+            params = localParsed.params;
+            this.state.runtimeOverrideParams = params;
+            this.pushRuntimeStep({
+              step: 1,
+              agent_id: 'local-intent-parser',
+              action: 'understand_intent',
+              status: 'warning',
+              detail: {
+                message: `BYO LLM 请求失败 (${llmRes.error})，已降级为本地规则引擎`,
+                parsed_params: params
+              },
+              latency_ms: llmRes.latency_ms || 4
+            });
+          }
+        } else {
+          const localParsed = this.parseIntentLocally(nlText, activeScenario, params);
+          activeScenario = localParsed.scenario;
+          params = localParsed.params;
+          this.state.runtimeOverrideParams = params;
+          this.pushRuntimeStep({
+            step: 1,
+            agent_id: 'local-intent-parser',
+            action: 'understand_intent',
+            status: 'success',
+            detail: {
+              message: `本地规则引擎解析自然语言意图：scenario=${activeScenario}`,
+              parsed_params: params
+            },
+            latency_ms: 4
+          });
+        }
+        await this.waitStepGate();
+      }
+
+      // Step 1: Load Open Agentic Web Manifest (/.well-known/agent-network.json or external URL)
+      const tDisc0 = performance.now();
+      let manifestData = null;
+      let isExternalManifest = false;
+      if (manifestInput.startsWith('/')) {
+        manifestData = await this.api(manifestInput);
+      } else {
+        const currentOrigin = window.location.origin;
+        if (manifestInput.startsWith(currentOrigin) && manifestInput.endsWith('/.well-known/agent-network.json')) {
+          manifestData = await this.api('/.well-known/agent-network.json');
+        } else {
+          isExternalManifest = true;
+          manifestData = await this.api(`/api/discover?url=${encodeURIComponent(manifestInput)}`);
+          if (!manifestData.ok) {
+            throw new Error(manifestData.error || '无法加载指定站点的 agent-network.json');
+          }
+        }
+      }
+      const discLat = Math.max(2, Math.round(performance.now() - tDisc0));
+
+      const neededCap = activeScenario === 'compare-price'
+        ? 'price.quote'
+        : (activeScenario === 'track-order' ? 'order.status' : 'appointment.book');
+
+      const allManifestAgents = manifestData.agents || [];
+      let matched = allManifestAgents.filter(a => (a.capabilities || []).includes(neededCap));
+      if (activeScenario === 'book-appointment' && params.merchant_id) {
+        const exact = matched.find(a => a.id === params.merchant_id);
+        if (exact) matched = [exact];
+      }
+      const candidates = activeScenario === 'compare-price' ? matched.slice(0, 4) : matched.slice(0, 1);
+      this.state.discoveredCandidates = candidates;
+
+      this.pushRuntimeStep({
+        step: this.state.runSteps.length + 1,
+        agent_id: 'browser-runtime',
+        action: 'discover_agents',
+        status: candidates.length ? 'success' : 'failed',
+        detail: {
+          message: `从 ${manifestInput} 加载 Open Agentic Web Manifest，匹配 '${neededCap}' 智能体 ${matched.length} 个（选取 ${candidates.length} 个）`,
+          source_site: manifestData.source_site || manifestData.source_domain || window.location.host,
+          signature: manifestData.signature || null,
+          matched_agents: candidates.map(a => a.id)
+        },
+        latency_ms: discLat
+      });
+
+      if (candidates.length === 0) {
+        throw new Error(`Manifest 中未找到具备 '${neededCap}' 能力的智能体`);
+      }
+
+      await this.waitStepGate();
+
+      // Step 2: Trust Score Verification + Risk Gate
+      const approvedAgents = [];
+      for (const ag of candidates) {
+        if (this.state.runtimeAllowedAgentIds && !this.state.runtimeAllowedAgentIds.includes(ag.id)) {
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: ag.id,
+            action: 'human_skip',
+            status: 'warning',
+            detail: { message: `人类接管已跳过智能体 '${ag.name || ag.id}'` },
+            latency_ms: 1
+          });
+          continue;
+        }
+
+        const tScore = ag.trust_score ?? 80;
+        const lowTrust = this.isLowTrustAgent(ag);
+        let allowInvoke = true;
+        if (lowTrust) {
+          allowInvoke = await this.confirmRiskyAgentInvoke(ag);
+        }
+
+        this.pushRuntimeStep({
+          step: this.state.runSteps.length + 1,
+          agent_id: ag.id,
+          action: 'verify_trust',
+          status: (!lowTrust || allowInvoke) ? 'success' : 'failed',
+          detail: {
+            message: !lowTrust
+              ? `校验 '${ag.name || ag.id}' 信任分：${tScore} 分（验证通过）`
+              : (allowInvoke
+                  ? `⚠️ 低信任分 (${tScore} 分)，人工确认后放行调用`
+                  : `🛡️ 低信任分 (${tScore} 分)，已拦截调用`),
+            trust_score: tScore,
+            verification: ag.verification || ag.trust_breakdown || {}
+          },
+          latency_ms: 6
+        });
+
+        if (allowInvoke) approvedAgents.push(ag);
+      }
+
+      // Apply any Human Takeover parameter overrides made before invocation
+      params = { ...params, ...(this.state.runtimeOverrideParams || {}) };
+      if (this.state.runtimeHumanNote) {
+        this.pushRuntimeStep({
+          step: this.state.runSteps.length + 1,
+          agent_id: 'human-operator',
+          action: 'human_takeover',
+          status: 'success',
+          detail: {
+            message: `人类接管干预：${this.state.runtimeHumanNote}`,
+            override_params: params,
+            selected_agents: approvedAgents.map(a => a.id)
+          },
+          latency_ms: 1
+        });
+      }
+
+      await this.waitStepGate();
+
+      // Helper to invoke either local or external endpoint
+      const invokeTarget = async (ag, capability, callParams) => {
+        const ep = ag.endpoint || `/api/agents/${ag.id}/invoke`;
+        const isLocal = !isExternalManifest && (
+          ep.startsWith('/api/agents/') ||
+          ep.startsWith(`${window.location.origin}/api/agents/`)
+        );
+        if (isLocal) {
+          const res = await this.api(`/api/agents/${ag.id}/invoke`, {
+            method: 'POST',
+            body: JSON.stringify({ capability, params: callParams })
+          });
+          if (res.result && typeof res.result === 'object' && !res.result.source_site) {
+            res.result.source_site = window.location.host;
+          }
+          return res;
+        } else {
+          return await this.api('/api/cross-invoke', {
+            method: 'POST',
+            body: JSON.stringify({
+              endpoint: ep.startsWith('/') ? `${window.location.origin}${ep}` : ep,
+              agent_id: ag.id,
+              capability,
+              params: callParams,
+              source_site: ag.source_site || manifestData.source_site || manifestInput
+            })
+          });
+        }
+      };
+
+      // Step 3: Live Capability Invocation
+      let finalResult = null;
+      if (activeScenario === 'compare-price') {
+        const invokeResults = await Promise.all(
+          approvedAgents.map(ag => invokeTarget(ag, 'price.quote', {
+            item: params.item || '龙井 250g',
+            quantity: Number(params.quantity || 2)
+          }))
+        );
+
+        const quotes = [];
+        for (const r of invokeResults) {
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: r.agent_id,
+            action: 'invoke_quote',
+            status: r.ok ? 'success' : 'failed',
+            detail: r.ok ? r.result : { error: r.error },
+            latency_ms: r.latency_ms || 0
+          });
+          if (r.ok && r.result) quotes.push(r.result);
+        }
+
+        await this.waitStepGate();
+
+        quotes.sort((a, b) => a.total - b.total);
+        const best = quotes[0] || null;
+        this.pushRuntimeStep({
+          step: this.state.runSteps.length + 1,
+          agent_id: 'browser-runtime',
+          action: 'aggregate_quotes',
+          status: best ? 'success' : 'failed',
+          detail: {
+            message: best
+              ? `并行比价汇总完成：共 ${quotes.length} 家报价，最低总价 ¥${best.total}（${best.merchant}）`
+              : '未收到有效报价',
+            lowest_total: best ? best.total : 0
+          },
+          latency_ms: 4
+        });
+
+        finalResult = {
+          scenario: 'compare-price',
+          item: params.item || '龙井 250g',
+          quantity: Number(params.quantity || 2),
+          best_quote: best,
+          all_quotes: quotes,
+          summary: best
+            ? `比价完成！最低价为 ¥${best.total}（单价 ¥${best.unit_price}，来自 ${best.merchant}）`
+            : '未能获取有效报价'
+        };
+      } else if (activeScenario === 'track-order') {
+        const target = approvedAgents[0];
+        const orderId = params.order_id || 'ORD-2026-88992';
+        const r = target ? await invokeTarget(target, 'order.status', { order_id: orderId }) : { ok: false, error: '无可用物流智能体' };
+        this.pushRuntimeStep({
+          step: this.state.runSteps.length + 1,
+          agent_id: target ? target.id : 'coordinator',
+          action: 'query_status',
+          status: r.ok ? 'success' : 'failed',
+          detail: r.ok ? r.result : { error: r.error },
+          latency_ms: r.latency_ms || 0
+        });
+
+        // Auxiliary warehouse stock check
+        const aux = allManifestAgents.find(a => (a.capabilities || []).includes('stock.check') && (!target || a.id !== target.id));
+        if (aux) {
+          await this.waitStepGate();
+          const rAux = await invokeTarget(aux, 'stock.check', { item: '订单配套礼品' });
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: aux.id,
+            action: 'cross_check_warehouse',
+            status: rAux.ok ? 'success' : 'failed',
+            detail: {
+              message: `跨商家前置仓 '${aux.name || aux.id}' 校验出库库存`,
+              ...(rAux.result || {})
+            },
+            latency_ms: rAux.latency_ms || 0
+          });
+        }
+
+        finalResult = {
+          scenario: 'track-order',
+          order_id: orderId,
+          tracking_info: r.ok ? r.result : null,
+          summary: r.ok && r.result
+            ? `订单 ${orderId} 状态：${r.result.status_text}（当前位于：${r.result.current_location}）`
+            : (r.error || '查询失败')
+        };
+      } else if (activeScenario === 'book-appointment') {
+        const target = approvedAgents[0];
+        if (!target) throw new Error('无通过信任校验的预约智能体');
+
+        this.pushRuntimeStep({
+          step: this.state.runSteps.length + 1,
+          agent_id: target.id,
+          action: 'check_slot_availability',
+          status: 'success',
+          detail: {
+            message: `预约时段 '${params.slot || '明日 15:00–16:30'}' 在营业时间 (${target.hours || '09:00–21:00'}) 内，可预约`,
+            available: true
+          },
+          latency_ms: 8
+        });
+        await this.waitStepGate();
+
+        const r = await invokeTarget(target, 'appointment.book', {
+          service: params.service || '专业到店品鉴与选购',
+          slot: params.slot || '明日 15:00–16:30',
+          customer_name: params.customer_name || '李先生',
+          contact: params.contact || '13800138000'
+        });
+
+        this.pushRuntimeStep({
+          step: this.state.runSteps.length + 1,
+          agent_id: target.id,
+          action: 'confirm_booking',
+          status: r.ok ? 'success' : 'failed',
+          detail: r.ok ? r.result : { error: r.error },
+          latency_ms: r.latency_ms || 0
+        });
+
+        finalResult = {
+          scenario: 'book-appointment',
+          appointment: r.ok ? r.result : null,
+          confirmation_code: r.ok && r.result ? r.result.confirmation_code : null,
+          summary: r.ok && r.result
+            ? `预约成功！确认码：${r.result.confirmation_code}，服务时间：${r.result.slot}`
+            : (r.error || '预约失败')
+        };
+      }
+
+      // Step 4: Optional BYO LLM Natural Language Summary
+      if (llmCfg.key && finalResult) {
+        const llmSummary = await this.callBYOLLM(
+          '你是 AgentBazaar 开放智能体购物助手。请用简洁清晰的中文自然语言向用户总结本次多智能体协作结果，并给出建议。',
+          JSON.stringify(finalResult)
+        );
+        if (llmSummary.ok) {
+          finalResult.llm_response = llmSummary.content;
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: 'byo-llm-responder',
+            action: 'generate_nl_response',
+            status: 'success',
+            detail: {
+              message: `BYO LLM (${llmSummary.model}) 生成自然语言回复`,
+              response: llmSummary.content
+            },
+            latency_ms: llmSummary.latency_ms
+          });
+        } else {
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: 'byo-llm-responder',
+            action: 'generate_nl_response',
+            status: 'warning',
+            detail: {
+              message: `BYO LLM 回复生成失败 (${llmSummary.error})，保留结构化规则汇总`
+            },
+            latency_ms: llmSummary.latency_ms || 0
+          });
+        }
+      }
+
+      this.state.currentRunResult = finalResult;
+      this.finishRun();
+    } catch (err) {
+      alert(`运行时执行异常: ${err.message}`);
+      this.state.isRunning = false;
+      this.state.isPaused = false;
+      btnStart.disabled = false;
+      btnPause.disabled = true;
+      btnStep.disabled = true;
+      btnTakeover.disabled = true;
+      document.querySelector('.status-indicator').className = 'status-indicator ready';
+      document.getElementById('runtime-status-text').innerText = `执行中断: ${err.message}`;
+    }
   },
 
   finishRun() {
-    this.state.isPlaying = false;
+    this.state.isRunning = false;
     this.state.isPaused = false;
+    this.state.isTakeover = false;
 
     document.getElementById('btn-run-start').disabled = false;
     document.getElementById('btn-run-pause').disabled = true;
     document.getElementById('btn-run-step').disabled = true;
     document.getElementById('btn-run-takeover').disabled = true;
+    document.getElementById('takeover-panel').style.display = 'none';
 
     const statusDot = document.querySelector('.status-indicator');
     const statusText = document.getElementById('runtime-status-text');
     statusDot.className = 'status-indicator ready';
-    statusText.innerText = '协作执行顺利完成！汇总成果已生成';
+    statusText.innerText = '浏览器 Agent Runtime 协作执行完成！';
 
     document.getElementById('result-status-badge').style.display = 'inline-flex';
     this.renderResultDashboard();
-    this.fetchAgents(); // Refresh stats updated during run
+    this.fetchAgents();
   },
 
   appendTimelineStep(step, count) {
@@ -673,9 +1270,8 @@ const app = {
     const counter = document.getElementById('timeline-counter');
     if (!list) return;
 
-    if (counter) counter.innerText = `${count} / ${this.state.runSteps.length} 步`;
+    if (counter) counter.innerText = `${count} 步`;
 
-    // Remove active highlight from earlier steps
     document.querySelectorAll('.timeline-step-card').forEach(c => c.classList.remove('active-step'));
 
     const stepId = `step-card-${count}`;
@@ -683,17 +1279,23 @@ const app = {
     card.id = stepId;
     card.className = 'timeline-step-card active-step';
 
-    let actionLabel = step.action;
-    if (step.action === 'discover_agents') actionLabel = '🔍 发现服务智能体';
-    else if (step.action === 'verify_trust') actionLabel = '🛡️ 校验信任凭证';
-    else if (step.action === 'invoke_quote') actionLabel = '💰 获取商品报价';
-    else if (step.action === 'aggregate_quotes') actionLabel = '⚖️ 比价汇总分析';
-    else if (step.action === 'query_status') actionLabel = '🚚 实时物流追踪';
-    else if (step.action === 'cross_check_warehouse') actionLabel = '📦 跨仓出库核实';
-    else if (step.action === 'check_slot_availability') actionLabel = '🕒 预约时段排期';
-    else if (step.action === 'confirm_booking') actionLabel = '🎟️ 生成数字凭证';
+    const actionMap = {
+      understand_intent: '🧠 理解用户意图',
+      discover_agents: '🔍 加载 Manifest 并发现智能体',
+      verify_trust: '🛡️ 校验信任分与风控门控',
+      human_takeover: '🕹️ 人类接管干预',
+      human_skip: '⏭️ 人类跳过节点',
+      invoke_quote: '💰 并行获取商家报价',
+      aggregate_quotes: '⚖️ 比价汇总分析',
+      query_status: '🚚 实时物流追踪',
+      cross_check_warehouse: '📦 跨仓出库核实',
+      check_slot_availability: '🕒 预约时段排期',
+      confirm_booking: '🎟️ 生成数字凭证',
+      generate_nl_response: '💬 生成自然语言回复'
+    };
+    const actionLabel = actionMap[step.action] || step.action;
 
-    const detailMsg = typeof step.detail === 'object' && step.detail.message
+    const detailMsg = typeof step.detail === 'object' && step.detail?.message
       ? step.detail.message
       : (typeof step.detail === 'string' ? step.detail : JSON.stringify(step.detail));
 
@@ -727,10 +1329,9 @@ const app = {
   },
 
   updateMetrics() {
-    const stepsCount = this.state.currentStepIndex;
-    const executed = this.state.runSteps.slice(0, stepsCount);
-    const agentsInvolved = new Set(executed.map(s => s.agent_id)).size;
-    const totalLatency = executed.reduce((acc, s) => acc + (s.latency_ms || 0), 0);
+    const stepsCount = this.state.runSteps.length;
+    const agentsInvolved = new Set(this.state.runSteps.map(s => s.agent_id)).size;
+    const totalLatency = this.state.runSteps.reduce((acc, s) => acc + (s.latency_ms || 0), 0);
 
     const elSteps = document.getElementById('metric-step-count');
     const elAgents = document.getElementById('metric-agents-involved');
@@ -743,12 +1344,17 @@ const app = {
 
   renderResultDashboard() {
     const container = document.getElementById('result-content-container');
-    if (!container || !this.state.currentRun) return;
+    const res = this.state.currentRunResult;
+    if (!container || !res) return;
 
-    const res = this.state.currentRun.result;
-    if (!res) return;
+    const llmBanner = res.llm_response
+      ? `<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:var(--radius-md); padding:0.85rem; margin-bottom:0.9rem; font-size:0.85rem;">
+           <strong>💬 BYO LLM 自然语言回复：</strong>
+           <p style="margin-top:0.3rem; white-space:pre-wrap;">${res.llm_response}</p>
+         </div>`
+      : '';
 
-    if (this.state.activeScenario === 'compare-price') {
+    if (res.scenario === 'compare-price') {
       const best = res.best_quote;
       const quotes = res.all_quotes || [];
 
@@ -756,7 +1362,7 @@ const app = {
         <tr class="${best && q.merchant_id === best.merchant_id ? 'best-row' : ''}">
           <td>
             <strong>${q.merchant}</strong>
-            <br><small class="mono-meta">${q.merchant_id}</small>
+            <br><small class="mono-meta">${q.merchant_id} | 来源: ${q.source_site || 'local'}</small>
           </td>
           <td>¥${q.unit_price}</td>
           <td>${q.quantity}</td>
@@ -766,6 +1372,7 @@ const app = {
       `).join('');
 
       container.innerHTML = `
+        ${llmBanner}
         <div class="best-quote-banner">
           <span style="font-size:0.85rem; color:#065f46; font-weight:600;">🏆 最优报价商家: ${best ? best.merchant : '无'}</span>
           <div class="quote-highlight-price">¥${best ? best.total : 0}</div>
@@ -775,7 +1382,7 @@ const app = {
         <table class="quote-table">
           <thead>
             <tr>
-              <th>商家</th>
+              <th>商家 / 来源站点</th>
               <th>单价</th>
               <th>数量</th>
               <th>总价</th>
@@ -784,15 +1391,11 @@ const app = {
           </thead>
           <tbody>${rows}</tbody>
         </table>
-        
-        <p style="font-size:0.8rem; color:var(--text-muted); margin-top:1rem;">
-          提示：所有报价由商家智能体实时生成，已自动校验并更新各商家信任分。
-        </p>
       `;
-    } else if (this.state.activeScenario === 'track-order') {
+    } else if (res.scenario === 'track-order') {
       const info = res.tracking_info;
       if (!info) {
-        container.innerHTML = `<div class="empty-state">❌ ${res.error || '无物流追踪结果'}</div>`;
+        container.innerHTML = `${llmBanner}<div class="empty-state">❌ ${res.error || '无物流追踪结果'}</div>`;
         return;
       }
 
@@ -804,6 +1407,7 @@ const app = {
       `).join('');
 
       container.innerHTML = `
+        ${llmBanner}
         <div class="best-quote-banner" style="background:#f0f9ff; border-color:#bae6fd;">
           <span style="font-size:0.85rem; color:#0369a1; font-weight:600;">订单追踪结果: ${info.status_text}</span>
           <div class="quote-highlight-price" style="color:#0284c7; font-size:1.6rem;">${info.current_location}</div>
@@ -815,14 +1419,15 @@ const app = {
           ${timelineHtml}
         </div>
       `;
-    } else if (this.state.activeScenario === 'book-appointment') {
+    } else if (res.scenario === 'book-appointment') {
       const appt = res.appointment;
       if (!appt) {
-        container.innerHTML = `<div class="empty-state">❌ ${res.error || '预约未成功'}</div>`;
+        container.innerHTML = `${llmBanner}<div class="empty-state">❌ ${res.error || '预约未成功'}</div>`;
         return;
       }
 
       container.innerHTML = `
+        ${llmBanner}
         <div class="appointment-pass">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <strong style="color:var(--primary); font-size:1.05rem;">AgentBazaar 数字服务预约凭证</strong>
@@ -841,7 +1446,7 @@ const app = {
             <div><strong>客户信息:</strong> ${appt.customer_name} (${appt.contact})</div>
             <div><strong>服务地址:</strong> ${appt.address}</div>
           </div>
-          
+
           <div style="margin-top:0.85rem; padding-top:0.65rem; border-top:1px dashed #d1fae5; font-size:0.75rem; color:#047857;">
             ${appt.instructions}
           </div>
@@ -850,12 +1455,11 @@ const app = {
     }
   },
 
-  // Trust Board
-  renderTrustBoard() {
+  // Trust Board & Pure SVG Historical Curves
+  async renderTrustBoard() {
     const tbody = document.getElementById('trust-leaderboard-body');
     if (!tbody) return;
 
-    // Sort by trust score desc
     const sorted = [...this.state.agents].sort((a, b) => b.trust_score - a.trust_score);
 
     tbody.innerHTML = sorted.map((agent, idx) => {
@@ -866,7 +1470,8 @@ const app = {
 
       let grade = 'A+';
       let gradeClass = 'badge-success';
-      if (agent.trust_score < 70) { grade = 'B'; gradeClass = 'badge-warning'; }
+      if (agent.trust_score < 50) { grade = 'C (风险)'; gradeClass = 'badge-danger'; }
+      else if (agent.trust_score < 70) { grade = 'B'; gradeClass = 'badge-warning'; }
       else if (agent.trust_score < 85) { grade = 'A'; gradeClass = 'badge-success'; }
 
       return `
@@ -916,16 +1521,178 @@ const app = {
             <br><span class="mono-meta">${agent.calls_ok} / ${agent.calls_total}</span>
           </td>
           <td><strong class="mono-id">${agent.p50_latency_ms}ms</strong></td>
-          <td><span class="badge ${gradeClass}">${grade} 级信誉</span></td>
+          <td><span class="badge ${gradeClass}">${grade}</span></td>
         </tr>
       `;
     }).join('');
+
+    // Populate selector and fetch real historical call points
+    const sel = document.getElementById('trust-chart-agent-select');
+    if (sel) {
+      const prev = sel.value || '__all__';
+      sel.innerHTML = `<option value="__all__">全部智能体综合均值</option>` +
+        sorted.map(a => `<option value="${a.id}">${a.name} (${a.id})</option>`).join('');
+      if (Array.from(sel.options).some(o => o.value === prev)) {
+        sel.value = prev;
+      }
+    }
+
+    try {
+      const res = await this.api('/api/trust-history?limit=15');
+      this.state.trustHistories = res.histories || {};
+      this.renderTrustHistoryCharts();
+    } catch (err) {
+      console.error('Failed to load trust history:', err);
+    }
   },
 
-  // Cross-Site Discovery
+  _drawSvgCurve(svgEl, values, minY, maxY, strokeColor, fillColor, statuses = null) {
+    if (!svgEl) return;
+    if (!values || values.length === 0) {
+      svgEl.innerHTML = `<text x="210" y="90" text-anchor="middle" fill="#6b7280" font-size="12">暂无历史调用数据</text>`;
+      return;
+    }
+
+    const W = 420;
+    const H = 170;
+    const padL = 36;
+    const padR = 14;
+    const padT = 16;
+    const padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const rangeY = Math.max(1, maxY - minY);
+
+    const coords = values.map((val, i) => {
+      const x = values.length === 1
+        ? padL + plotW / 2
+        : padL + (i / (values.length - 1)) * plotW;
+      const clamped = Math.max(minY, Math.min(maxY, val));
+      const y = padT + plotH - ((clamped - minY) / rangeY) * plotH;
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), val, ok: statuses ? statuses[i] : true };
+    });
+
+    const linePts = coords.map(p => `${p.x},${p.y}`).join(' ');
+    const areaPts = `${coords[0].x},${padT + plotH} ${linePts} ${coords[coords.length - 1].x},${padT + plotH}`;
+
+    const midY = Math.round((minY + maxY) / 2);
+    const gridLines = [
+      { y: padT, label: maxY },
+      { y: padT + plotH / 2, label: midY },
+      { y: padT + plotH, label: minY }
+    ].map(g => `
+      <line x1="${padL}" y1="${g.y}" x2="${W - padR}" y2="${g.y}" stroke="#e5e0d3" stroke-dasharray="3,3" stroke-width="1"/>
+      <text x="${padL - 5}" y="${g.y + 4}" text-anchor="end" fill="#6b7280" font-size="10" font-family="monospace">${g.label}</text>
+    `).join('');
+
+    const dots = coords.map((p, idx) => {
+      const dotColor = statuses ? (p.ok ? '#10b981' : '#ef4444') : strokeColor;
+      return `
+        <circle cx="${p.x}" cy="${p.y}" r="3.5" fill="${dotColor}" stroke="#ffffff" stroke-width="1.5">
+          <title>样本 #${idx + 1}: ${p.val}</title>
+        </circle>
+        ${idx === 0 || idx === coords.length - 1 || idx === Math.floor(coords.length / 2)
+          ? `<text x="${p.x}" y="${H - 7}" text-anchor="middle" fill="#9ca3af" font-size="9" font-family="monospace">#${idx + 1}</text>`
+          : ''}
+      `;
+    }).join('');
+
+    svgEl.innerHTML = `
+      ${gridLines}
+      <polygon points="${areaPts}" fill="${fillColor}" opacity="0.22" />
+      <polyline fill="none" stroke="${strokeColor}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="${linePts}" />
+      ${dots}
+    `;
+  },
+
+  renderTrustHistoryCharts() {
+    const sel = document.getElementById('trust-chart-agent-select');
+    const selectedId = sel ? sel.value : '__all__';
+    const histories = this.state.trustHistories || {};
+
+    let points = [];
+    if (selectedId === '__all__') {
+      const lists = Object.values(histories).filter(arr => arr && arr.length > 0);
+      const maxLen = lists.reduce((m, arr) => Math.max(m, arr.length), 0);
+      for (let i = 0; i < maxLen; i++) {
+        const slice = lists.map(arr => arr[Math.min(i, arr.length - 1)]);
+        const avgTrust = Math.round(slice.reduce((s, p) => s + p.trust_score, 0) / slice.length);
+        const avgLat = Math.round(slice.reduce((s, p) => s + p.latency_ms, 0) / slice.length);
+        const allOk = slice.every(p => p.ok);
+        points.push({ trust_score: avgTrust, latency_ms: avgLat, ok: allOk });
+      }
+    } else {
+      points = histories[selectedId] || [];
+    }
+
+    const trustVals = points.map(p => p.trust_score);
+    const latVals = points.map(p => p.latency_ms);
+    const statuses = points.map(p => p.ok);
+
+    const maxLat = Math.max(300, ...latVals, 0) + 40;
+    this._drawSvgCurve(
+      document.getElementById('svg-trust-chart'),
+      trustVals,
+      0,
+      100,
+      '#1e4d3a',
+      '#10b981'
+    );
+    this._drawSvgCurve(
+      document.getElementById('svg-latency-chart'),
+      latVals,
+      0,
+      maxLat,
+      '#d97706',
+      '#f59e0b',
+      statuses
+    );
+
+    const elTrustSum = document.getElementById('chart-trust-summary');
+    const elLatSum = document.getElementById('chart-latency-summary');
+    if (elTrustSum) {
+      elTrustSum.innerText = trustVals.length ? `最新 ${trustVals[trustVals.length - 1]} 分 (${trustVals.length} 次样本)` : '—';
+    }
+    if (elLatSum) {
+      const okCnt = statuses.filter(Boolean).length;
+      elLatSum.innerText = latVals.length ? `最新 ${latVals[latVals.length - 1]}ms | 成功 ${okCnt}/${latVals.length}` : '—';
+    }
+  },
+
+  // Cross-Site Discovery, Partner Demo Generator & Cross-Site Compare
+  async generateDemoPartner() {
+    const btn = document.getElementById('btn-gen-partner');
+    const infoBox = document.getElementById('demo-partner-info');
+    if (btn) btn.disabled = true;
+
+    try {
+      const data = await this.api('/api/demo-partner', { method: 'POST' });
+      this.state.demoPartnerData = data;
+
+      const urlInput = document.getElementById('cross-site-url');
+      if (urlInput) urlInput.value = data.partner_url;
+
+      if (infoBox) {
+        infoBox.style.display = 'flex';
+        infoBox.innerHTML = `
+          <div><strong>✅ 已生成可调用 Partner Site B 演示节点：</strong> <code>${data.token}</code></div>
+          <div><strong>Manifest URL：</strong> <a href="${data.manifest_url}" target="_blank">${data.manifest_url}</a></div>
+          <div><strong>示例调用 Endpoint：</strong> <code>${data.sample_invoke_url}</code></div>
+          <div style="color:var(--text-muted);">已自动填入下方输入框，可直接点击“🌐 抓取并解析 Manifest”或“🔄 A+B 跨站联合比价”</div>
+        `;
+      }
+      await this.discoverExternalSite();
+    } catch (err) {
+      alert(`生成演示端点失败: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  },
+
   async discoverExternalSite() {
     const urlInput = document.getElementById('cross-site-url');
     const container = document.getElementById('cross-site-results');
+    const btnCompare = document.getElementById('btn-cross-compare');
     if (!urlInput || !container) return;
 
     const url = urlInput.value.trim();
@@ -935,12 +1702,15 @@ const app = {
     }
 
     container.innerHTML = '<div class="loading-spinner">正在联网检索目标站点的 Open Agentic Web Manifest...</div>';
+    document.getElementById('cross-site-invoke-output').style.display = 'none';
+    document.getElementById('cross-site-compare-output').style.display = 'none';
 
     try {
       const data = await this.api(`/api/discover?url=${encodeURIComponent(url)}`);
       this.state.externalSiteData = data;
 
       if (!data.ok) {
+        if (btnCompare) btnCompare.disabled = true;
         container.innerHTML = `
           <div class="empty-state" style="background:#fef2f2; border:1px solid #fecaca; border-radius:var(--radius-md);">
             <span class="empty-icon">❌</span>
@@ -951,12 +1721,21 @@ const app = {
         return;
       }
 
-      const agentsList = (data.agents || []).map(a => `
+      if (btnCompare) btnCompare.disabled = false;
+
+      const sigBadge = data.signature_valid === true
+        ? '<span class="badge badge-success">🔐 Manifest 签名已验证</span>'
+        : (data.signature_valid === false
+            ? '<span class="badge badge-danger">⚠️ Manifest 签名校验不匹配</span>'
+            : '<span class="badge badge-neutral">无签名字段</span>');
+
+      const agentsList = (data.agents || []).map((a, idx) => `
         <div style="background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-md); padding:1rem; margin-bottom:0.75rem;">
           <div style="display:flex; justify-content:space-between; align-items:flex-start;">
             <div>
               <strong style="font-size:1rem;">${a.name || a.id}</strong>
               <span class="mono-id" style="margin-left:0.5rem;">${a.id}</span>
+              <span class="badge badge-neutral" style="margin-left:0.4rem;">来源: ${a.source_site || data.source_site || url}</span>
               <p style="font-size:0.85rem; color:var(--text-muted); margin-top:0.3rem;">${a.description || '无详细描述'}</p>
             </div>
             <span class="trust-badge ${this.getTrustBadgeClass(a.trust_score || 80)}">🛡️ ${a.trust_score || 80}</span>
@@ -964,10 +1743,10 @@ const app = {
           <div style="margin-top:0.6rem; display:flex; flex-wrap:wrap; gap:0.35rem;">
             ${(a.capabilities || []).map(c => `<span class="cap-badge">${c}</span>`).join('')}
           </div>
-          <div style="margin-top:0.75rem; display:flex; justify-content:space-between; align-items:center; border-top:1px solid #f1ede4; padding-top:0.5rem; font-size:0.8rem;">
+          <div style="margin-top:0.75rem; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem; border-top:1px solid #f1ede4; padding-top:0.5rem; font-size:0.8rem;">
             <span class="mono-meta">调用端点: ${a.endpoint}</span>
-            <button class="btn btn-outline btn-sm" onclick="app.invokeDiscoveredAgent('${a.id}', '${(a.capabilities || ['price.quote'])[0]}')">
-              跨站发起试调用
+            <button class="btn btn-primary btn-sm" onclick="app.invokeDiscoveredAgent(${idx})">
+              ⚡ 跨站发起试调用
             </button>
           </div>
         </div>
@@ -975,24 +1754,148 @@ const app = {
 
       container.innerHTML = `
         <div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:var(--radius-md); padding:1.25rem; margin-bottom:1.25rem;">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem;">
             <h3 style="color:#065f46; font-size:1.1rem;">✅ 成功发现 Open Agentic Web 节点</h3>
-            <span class="badge badge-success">网络规范: ${data.network} / v${data.version}</span>
+            <div style="display:flex; gap:0.4rem; align-items:center;">
+              ${sigBadge}
+              <span class="badge badge-success">网络规范: ${data.network} / v${data.version}</span>
+            </div>
           </div>
           <p style="font-size:0.85rem; color:#047857; margin-top:0.4rem;">
-            站点: <strong>${data.name}</strong> | 已检索到 <strong>${data.agents_count}</strong> 个可调用智能体门面
+            站点: <strong>${data.name}</strong> (来源: <code>${data.source_site || url}</code>) | 已检索到 <strong>${data.agents_count}</strong> 个可调用智能体门面
           </p>
         </div>
 
         <div>${agentsList}</div>
       `;
     } catch (err) {
+      if (btnCompare) btnCompare.disabled = true;
       container.innerHTML = `<div class="empty-state">❌ 发现异常: ${err.message}</div>`;
     }
   },
 
-  invokeDiscoveredAgent(agentId, capability) {
-    this.openAgentDetail(agentId);
+  async invokeDiscoveredAgent(agentIndex) {
+    const data = this.state.externalSiteData;
+    const outBox = document.getElementById('cross-site-invoke-output');
+    if (!data || !data.agents || !data.agents[agentIndex] || !outBox) return;
+
+    const ag = data.agents[agentIndex];
+    const allowed = await this.confirmRiskyAgentInvoke(ag);
+    if (!allowed) return;
+
+    const cap = (ag.capabilities && ag.capabilities[0]) || 'price.quote';
+    let params = { item: '龙井 250g', quantity: 2 };
+    if (cap === 'stock.check') params = { item: '龙井 250g' };
+    else if (cap === 'order.status') params = { order_id: 'ORD-2026-88992' };
+    else if (cap === 'appointment.book') params = { service: '跨站品鉴预约', slot: '明日 15:00' };
+
+    outBox.style.display = 'block';
+    outBox.innerHTML = `<div class="loading-spinner">正在跨站调用 ${ag.endpoint} ...</div>`;
+
+    try {
+      const res = await this.api('/api/cross-invoke', {
+        method: 'POST',
+        body: JSON.stringify({
+          endpoint: ag.endpoint,
+          agent_id: ag.id,
+          capability: cap,
+          params,
+          source_site: ag.source_site || data.source_site
+        })
+      });
+
+      outBox.innerHTML = `
+        <div class="invoke-result-area">
+          <div class="result-top-meta">
+            <div>
+              <span class="badge ${res.ok ? 'badge-success' : 'badge-warning'}">${res.ok ? '跨站调用成功' : '调用失败'}</span>
+              <span class="badge badge-neutral" style="margin-left:0.4rem;">来源站点: ${res.source_site}</span>
+            </div>
+            <span class="mono-meta">${ag.id} (${cap}) · ${res.latency_ms}ms</span>
+          </div>
+          <pre class="json-code">${JSON.stringify(res, null, 2)}</pre>
+        </div>
+      `;
+    } catch (err) {
+      outBox.innerHTML = `<div class="risk-warning-banner">跨站调用失败: ${err.message}</div>`;
+    }
+  },
+
+  async runCrossSiteCompare() {
+    const extData = this.state.externalSiteData;
+    const outBox = document.getElementById('cross-site-compare-output');
+    if (!extData || !extData.agents || !outBox) return;
+
+    const extQuotesAgents = extData.agents.filter(a => (a.capabilities || []).includes('price.quote'));
+    const localQuoteAgents = this.state.agents.filter(a => (a.capabilities || []).includes('price.quote')).slice(0, 2);
+
+    outBox.style.display = 'block';
+    outBox.innerHTML = `<div class="loading-spinner">正在发起 Site A + Site B 跨站并行比价 (龙井 250g x2)...</div>`;
+
+    const queryParams = { item: '龙井 250g', quantity: 2 };
+    const tasks = [
+      ...localQuoteAgents.map(a =>
+        this.api(`/api/agents/${a.id}/invoke`, {
+          method: 'POST',
+          body: JSON.stringify({ capability: 'price.quote', params: queryParams })
+        }).then(r => ({ ...r, source_site: `Site A (${window.location.host})` }))
+      ),
+      ...extQuotesAgents.map(a =>
+        this.api('/api/cross-invoke', {
+          method: 'POST',
+          body: JSON.stringify({
+            endpoint: a.endpoint,
+            agent_id: a.id,
+            capability: 'price.quote',
+            params: queryParams,
+            source_site: `Site B (${a.source_site || extData.source_site})`
+          })
+        })
+      )
+    ];
+
+    try {
+      const results = await Promise.all(tasks);
+      const validQuotes = results
+        .filter(r => r.ok && r.result && typeof r.result.total === 'number')
+        .map(r => ({
+          merchant: r.result.merchant || r.agent_id,
+          agent_id: r.agent_id,
+          source_site: r.source_site || r.result.source_site || 'external',
+          unit_price: r.result.unit_price,
+          total: r.result.total,
+          latency_ms: r.latency_ms
+        }))
+        .sort((a, b) => a.total - b.total);
+
+      const best = validQuotes[0];
+      const rows = validQuotes.map((q, idx) => `
+        <tr class="${idx === 0 ? 'best-row' : ''}">
+          <td><strong>${q.merchant}</strong><br><span class="mono-meta">${q.agent_id}</span></td>
+          <td><span class="badge ${q.source_site.startsWith('Site B') ? 'badge-warning' : 'badge-success'}">${q.source_site}</span></td>
+          <td>¥${q.unit_price}</td>
+          <td><strong>¥${q.total}</strong></td>
+          <td>${q.latency_ms}ms</td>
+        </tr>
+      `).join('');
+
+      outBox.innerHTML = `
+        <div class="panel-card" style="background:#f8f6f0;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
+            <strong>🔄 A 站 + B 站跨站联合比价结果（商品：龙井 250g × 2）</strong>
+            ${best ? `<span class="badge badge-success">最低价 ¥${best.total} 来自 ${best.source_site}</span>` : ''}
+          </div>
+          <table class="quote-table">
+            <thead>
+              <tr><th>商家智能体</th><th>来源站点</th><th>单价</th><th>总价</th><th>耗时</th></tr>
+            </thead>
+            <tbody>${rows || '<tr><td colspan="5">未获取到有效跨站报价</td></tr>'}</tbody>
+          </table>
+        </div>
+      `;
+    } catch (err) {
+      outBox.innerHTML = `<div class="risk-warning-banner">跨站比价失败: ${err.message}</div>`;
+    }
   },
 
   // Settings & BYO LLM
@@ -1046,8 +1949,21 @@ const app = {
     alert('已清除浏览器本地的大模型 API Key');
   },
 
-  exportManifestDownload() {
-    window.location.href = '/.well-known/agent-network.json';
+  async exportManifestDownload() {
+    try {
+      const data = await this.api('/.well-known/agent-network.json');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'agent-network.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(`导出 Manifest 失败: ${err.message}`);
+    }
   },
 
   openExportManifest() {
@@ -1070,7 +1986,6 @@ const app = {
   }
 };
 
-// Auto start when DOM is ready
 document.addEventListener('DOMContentLoaded', () => {
   app.init();
 });

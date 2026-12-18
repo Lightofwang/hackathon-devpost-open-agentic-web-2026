@@ -12,12 +12,14 @@ class TestAPIEndpoints(unittest.TestCase):
         registry.reset_to_seeds()
 
     def test_health_check(self):
-        """GET /api/health must return 200 with status ok."""
+        """GET and HEAD /api/health must return 200 with status ok."""
         res = self.client.get("/api/health")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["status"], "ok")
         self.assertEqual(data["version"], "0.1.0")
+        head_res = self.client.head("/api/health")
+        self.assertEqual(head_res.status_code, 200)
 
     def test_list_agents(self):
         """GET /api/agents returns seed agents and supports filtering."""
@@ -174,6 +176,99 @@ class TestAPIEndpoints(unittest.TestCase):
         res = self.client.post("/api/reset")
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.json()["ok"])
+
+    def test_manifest_signature_and_sorting(self):
+        """Manifest includes verifiable signature and /api/agents supports sorting."""
+        res = self.client.get("/.well-known/agent-network.json")
+        self.assertEqual(res.status_code, 200)
+        manifest = res.json()
+        self.assertIn("signature", manifest)
+        self.assertTrue(manifest["signature"].startswith("sha256:"))
+
+        res_lat = self.client.get("/api/agents?sort=latency")
+        self.assertEqual(res_lat.status_code, 200)
+        lats = [a["p50_latency_ms"] for a in res_lat.json()["agents"]]
+        self.assertEqual(lats, sorted(lats))
+
+        res_asc = self.client.get("/api/agents?sort=trust_asc")
+        self.assertEqual(res_asc.status_code, 200)
+        scores = [a["trust_score"] for a in res_asc.json()["agents"]]
+        self.assertEqual(scores, sorted(scores))
+
+    def test_trust_history_endpoints(self):
+        """GET /api/trust-history and /api/agents/{id} return invocation history curves."""
+        res_all = self.client.get("/api/trust-history")
+        self.assertEqual(res_all.status_code, 200)
+        histories = res_all.json()["histories"]
+        self.assertIn("shop-tea-001", histories)
+        self.assertGreaterEqual(len(histories["shop-tea-001"]), 2)
+
+        res_detail = self.client.get("/api/agents/shop-tea-001")
+        self.assertEqual(res_detail.status_code, 200)
+        self.assertIn("history", res_detail.json())
+        self.assertGreaterEqual(len(res_detail.json()["history"]), 2)
+
+    def test_demo_partner_cross_site_discovery_and_invoke(self):
+        """One-click demo partner generates a callable Site B manifest and cross-invoke works."""
+        res_gen = self.client.post("/api/demo-partner")
+        self.assertEqual(res_gen.status_code, 201)
+        partner = res_gen.json()
+        self.assertTrue(partner["ok"])
+        token = partner["token"]
+
+        # Partner manifest endpoint
+        res_mf = self.client.get(f"/partner/{token}/.well-known/agent-network.json")
+        self.assertEqual(res_mf.status_code, 200)
+        mf = res_mf.json()
+        self.assertEqual(mf["network"], f"partner-{token}")
+        self.assertGreaterEqual(len(mf["agents"]), 2)
+
+        # Discover partner via /api/discover
+        res_disc = self.client.get(f"/api/discover?url={partner['partner_url']}")
+        self.assertEqual(res_disc.status_code, 200)
+        disc = res_disc.json()
+        self.assertTrue(disc["ok"])
+        self.assertTrue(disc["signature_valid"])
+        first_agent = disc["agents"][0]
+
+        # Cross-site invoke via /api/cross-invoke
+        res_ci = self.client.post(
+            "/api/cross-invoke",
+            json={
+                "endpoint": first_agent["endpoint"],
+                "agent_id": first_agent["id"],
+                "capability": "price.quote",
+                "params": {"item": "龙井 250g", "quantity": 2},
+                "source_site": disc["source_site"],
+            },
+        )
+        self.assertEqual(res_ci.status_code, 200)
+        ci = res_ci.json()
+        self.assertTrue(ci["ok"])
+        self.assertEqual(ci["source_site"], disc["source_site"])
+        self.assertIn("total", ci["result"])
+
+    def test_frontend_ui_completeness_and_zero_cdn(self):
+        """Root HTML must include all required UI elements and zero external CDN links."""
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        html = res.text
+        required_ids = [
+            "market-sort-select",
+            "play-manifest-url",
+            "play-nl-input",
+            "takeover-panel",
+            "svg-trust-chart",
+            "svg-latency-chart",
+            "btn-gen-partner",
+            "btn-cross-compare",
+            "modal-risk-warning",
+        ]
+        for elem_id in required_ids:
+            self.assertIn(elem_id, html)
+        self.assertNotIn("cdn.", html.lower())
+        self.assertNotIn("unpkg.com", html.lower())
+        self.assertNotIn("jsdelivr.net", html.lower())
 
 
 if __name__ == "__main__":

@@ -126,3 +126,14 @@ OK
 - [x] 赛事规格与计划镜像：`projects/devpost-open-agentic-web-2026/SPEC.md`、`PLAN.md`
 - [x] 依赖声明：`projects/devpost-open-agentic-web-2026/requirements.txt`
 - [x] 验收成果总结：`projects/devpost-open-agentic-web-2026/RESULT.md`
+
+---
+
+## 5. 覆盖率审计与对照实验增补 (Retrofit Update, 2026-12-18)
+
+1. **规格覆盖率审计与全量补齐 (`COVERAGE.md`)**：
+   - 修复了先前存在的局部/缺失项：实现真实域名/Manifest SHA-256 验真 (`app/manifest.py`)、低信任分 (`< 50`) 调用前风险确认弹窗 (`#modal-risk-warning`)、后端并发比价 (`ThreadPoolExecutor`) 与前端实时加载 `agent-network.json` 运行时（支持真实暂停/单步/参数与节点接管干预）、BYO LLM 意图解析与自然语言回复 (`callBYOLLM`)、信任榜纯 SVG 历史调用与延迟曲线 (`#svg-trust-chart` / `#svg-latency-chart`)、一键生成 Partner Site B 演示端点 (`/api/demo-partner`) 与跨站比价来源标注 (`source_site`)、以及集市左侧筛选/排序侧边栏和 Manifest 文件下载。
+   - `COVERAGE.md` 审计结果：0 个未完成项。
+2. **自动化测试扩展**：全量运行 `python3 -m unittest discover -s tests -v` **26/26 OK**。
+3. **对照实验 (`experiment.py`)**：在 30 项任务（6 个已验真商家 + 3 个真实 HTTP 降级/未验真节点）上实测：AgentBazaar 任务完成率 **100.0% vs Baseline 86.7%**，调用错误率 **0.0% vs 20.0%**，劣质节点命中率 **0.0% vs 36.0%**，平均耗时 **115.6 ms vs 344.1 ms**（p50 **114.9 ms vs 182.2 ms**），付费 API 成本 **$0.00**。详见 `README.md` 首屏与 `experiment_results.json`。
+4. **评委指南 (`JUDGES.md`)**：新增零配置体验路径、一键启动命令、实验复现与深潜指南。

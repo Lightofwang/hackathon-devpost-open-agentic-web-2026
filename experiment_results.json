@@ -1,0 +1,41 @@
+{
+  "workload": "30 tasks (10 compare-price, 10 track-order, 10 book-appointment) over 9 agents (6 verified + 3 degraded HTTP endpoints)",
+  "baseline": {
+    "arm": "Baseline (Unranked Sequential)",
+    "tasks_total": 30,
+    "tasks_succeeded": 26,
+    "task_success_rate_pct": 86.7,
+    "total_invocations": 50,
+    "failed_invocations": 10,
+    "invocation_error_rate_pct": 20.0,
+    "degraded_node_hits": 18,
+    "degraded_hit_rate_pct": 36.0,
+    "mean_latency_ms": 344.1,
+    "p50_latency_ms": 182.2,
+    "avg_best_quote_cny": 194.4,
+    "paid_api_cost_usd": 0.0,
+    "sample_failures": [
+      "cmp-01 -> shop-慢响应老旧门店-7687: Service overloaded (503)",
+      "cmp-03 -> shop-慢响应老旧门店-7687: Service overloaded (503)",
+      "cmp-04 -> shop-慢响应老旧门店-7687: Service overloaded (503)",
+      "cmp-08 -> shop-不稳定外站商家-7676: 502 Upstream merchant gateway timeout",
+      "cmp-10 -> shop-未验真匿名节点-7689: Unverified manifest signature rejected"
+    ]
+  },
+  "agentbazaar": {
+    "arm": "AgentBazaar (Trust-Ranked + Parallel)",
+    "tasks_total": 30,
+    "tasks_succeeded": 30,
+    "task_success_rate_pct": 100.0,
+    "total_invocations": 70,
+    "failed_invocations": 0,
+    "invocation_error_rate_pct": 0.0,
+    "degraded_node_hits": 0,
+    "degraded_hit_rate_pct": 0.0,
+    "mean_latency_ms": 115.6,
+    "p50_latency_ms": 114.9,
+    "avg_best_quote_cny": 183.9,
+    "paid_api_cost_usd": 0.0,
+    "sample_failures": []
+  }
+}

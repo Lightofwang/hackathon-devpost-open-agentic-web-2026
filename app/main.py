@@ -1,15 +1,21 @@
 """Main FastAPI application for AgentBazaar."""
 
 import os
-from typing import Optional
-from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+import secrets
+from typing import Any, Dict, Optional
+import urllib.parse
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.engine import execute_agent_capability, run_orchestration
-from app.manifest import fetch_and_discover, generate_agent_network_manifest
-from app.models import AgentCreate, AgentDetail, InvokeRequest, InvokeResponse, RunCreate
+from app.manifest import (
+    fetch_and_discover,
+    generate_agent_network_manifest,
+    invoke_remote_endpoint,
+)
+from app.models import Agent, AgentCreate, CrossInvokeRequest, InvokeRequest, RunCreate, TrustBreakdown
 from app.registry import AgentRegistry
 
 app = FastAPI(
@@ -31,8 +37,57 @@ registry = AgentRegistry()
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
 
+# In-memory registry of generated callable Partner Site B demo instances
+DEMO_PARTNERS: Dict[str, Dict[str, Agent]] = {}
+
+
+def _build_partner_agents(token: str) -> Dict[str, Agent]:
+    """Deterministically build Partner Site B agents for a given demo token."""
+    return {
+        f"partner-tea-{token[:4]}": Agent(
+            id=f"partner-tea-{token[:4]}",
+            name="江南茗茶·跨站节点 (Site B)",
+            description="合作站点 B 茶叶直供智能体：支持跨站实时报价、库存查询与源站溯源",
+            capabilities=["price.quote", "stock.check"],
+            endpoint=f"/partner/{token}/agents/partner-tea-{token[:4]}/invoke",
+            price_range="¥45–¥420",
+            hours="08:30–21:30",
+            trust_score=91,
+            trust_breakdown=TrustBreakdown(verifiable=28, success_rate=36, latency=27),
+            calls_total=74,
+            calls_ok=71,
+            p50_latency_ms=165,
+            latencies=[155, 165, 175],
+        ),
+        f"partner-flower-{token[:4]}": Agent(
+            id=f"partner-flower-{token[:4]}",
+            name="花间集·跨站节点 (Site B)",
+            description="合作站点 B 花艺与礼品直配智能体：提供实时报价与到店预约",
+            capabilities=["price.quote", "appointment.book"],
+            endpoint=f"/partner/{token}/agents/partner-flower-{token[:4]}/invoke",
+            price_range="¥40–¥280",
+            hours="09:00–20:30",
+            trust_score=86,
+            trust_breakdown=TrustBreakdown(verifiable=28, success_rate=34, latency=24),
+            calls_total=48,
+            calls_ok=44,
+            p50_latency_ms=220,
+            latencies=[210, 220, 235],
+        ),
+    }
+
+
+def _get_partner_agents(token: str) -> Dict[str, Agent]:
+    if token not in DEMO_PARTNERS:
+        if token.startswith("demo-"):
+            DEMO_PARTNERS[token] = _build_partner_agents(token)
+        else:
+            raise HTTPException(status_code=404, detail=f"Demo partner '{token}' not found")
+    return DEMO_PARTNERS[token]
+
 
 @app.get("/api/health")
+@app.head("/api/health", include_in_schema=False)
 def health_check():
     return {"status": "ok", "version": "0.1.0"}
 
@@ -52,8 +107,9 @@ def get_manifest(request: Request):
 def list_agents(
     capability: Optional[str] = Query(None, description="Filter by capability name"),
     q: Optional[str] = Query(None, description="Search query string"),
+    sort: str = Query("trust_score", description="Sort field: trust_score, trust_asc, latency, calls"),
 ):
-    agents = registry.list_agents(capability=capability, q=q)
+    agents = registry.list_agents(capability=capability, q=q, sort=sort)
     return {
         "agents": [
             {
@@ -65,6 +121,7 @@ def list_agents(
                 "price_range": a.price_range,
                 "hours": a.hours,
                 "trust_score": a.trust_score,
+                "trust_breakdown": a.trust_breakdown.model_dump(),
                 "calls_total": a.calls_total,
                 "calls_ok": a.calls_ok,
                 "p50_latency_ms": a.p50_latency_ms,
@@ -76,7 +133,8 @@ def list_agents(
 
 @app.post("/api/agents", status_code=status.HTTP_201_CREATED)
 def create_agent(payload: AgentCreate, request: Request):
-    agent = registry.create_agent(payload)
+    base_url = str(request.base_url).rstrip("/")
+    agent = registry.create_agent(payload, base_url=base_url)
     if not agent:
         raise HTTPException(status_code=500, detail="Failed to create agent")
     return {
@@ -100,6 +158,7 @@ def get_agent_detail(agent_id: str):
     agent = registry.get_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    history = registry.get_agent_history(agent_id, limit=20)
     return {
         "id": agent.id,
         "name": agent.name,
@@ -113,7 +172,14 @@ def get_agent_detail(agent_id: str):
         "calls_total": agent.calls_total,
         "calls_ok": agent.calls_ok,
         "p50_latency_ms": agent.p50_latency_ms,
+        "history": history,
     }
+
+
+@app.get("/api/trust-history")
+def get_trust_history(limit: int = Query(15, ge=2, le=50)):
+    """Return historical invocation/trust trajectories for all registered agents."""
+    return {"histories": registry.get_all_trust_histories(limit=limit)}
 
 
 @app.post("/api/agents/{agent_id}/invoke")
@@ -140,9 +206,160 @@ def invoke_agent(agent_id: str, payload: InvokeRequest):
 
 
 @app.get("/api/discover")
-def discover_external_agents(url: str = Query(..., description="Target site URL")):
+def discover_external_agents(url: str = Query(..., description="Target site URL"), request: Request = None):
+    raw = (url or "").strip()
+    parsed = urllib.parse.urlparse(raw if raw.startswith(("http://", "https://")) else f"http://{raw}")
+    # Support in-process resolution for /partner/{token} even under TestClient
+    if parsed.path.startswith("/partner/"):
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] == "partner":
+            token = parts[1]
+            if token in DEMO_PARTNERS or token.startswith("demo-"):
+                base_url = f"{parsed.scheme}://{parsed.netloc}/partner/{token}"
+                agents_map = _get_partner_agents(token)
+                manifest_data = generate_agent_network_manifest(
+                    list(agents_map.values()),
+                    base_url=f"{parsed.scheme}://{parsed.netloc}",
+                    network_name=f"partner-{token}",
+                    site_name=f"AgentBazaar Partner Site ({token})",
+                    site_description="Callable Partner Site B demo node for cross-site Open Agentic Web invocation",
+                )
+                return {
+                    "ok": True,
+                    "url": f"{base_url}/.well-known/agent-network.json",
+                    "source_site": f"{parsed.netloc}/partner/{token}",
+                    "network": manifest_data["network"],
+                    "version": manifest_data["version"],
+                    "name": manifest_data["name"],
+                    "description": manifest_data["description"],
+                    "signature": manifest_data["signature"],
+                    "signature_valid": True,
+                    "agents_count": len(manifest_data["agents"]),
+                    "agents": [
+                        {**ag, "source_site": f"{parsed.netloc}/partner/{token}"}
+                        for ag in manifest_data["agents"]
+                    ],
+                }
     result = fetch_and_discover(url)
     return result
+
+
+@app.post("/api/cross-invoke")
+def cross_invoke_agent(payload: CrossInvokeRequest):
+    """Invoke a discovered external agent endpoint with source-site attribution."""
+    parsed = urllib.parse.urlparse(payload.endpoint.strip())
+    # If targeting a local /partner/{token}/agents/{agent_id}/invoke endpoint on same instance,
+    # execute directly to support TestClient and avoid single-process loopback overhead.
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if len(path_parts) == 5 and path_parts[0] == "partner" and path_parts[2] == "agents" and path_parts[4] == "invoke":
+        token = path_parts[1]
+        target_agent_id = path_parts[3]
+        if token in DEMO_PARTNERS or token.startswith("demo-"):
+            agents_map = _get_partner_agents(token)
+            if target_agent_id not in agents_map:
+                raise HTTPException(status_code=404, detail=f"Partner agent '{target_agent_id}' not found")
+            ag = agents_map[target_agent_id]
+            ok, lat, res, err = execute_agent_capability(
+                agent=Agent(**{**ag.model_dump(), "endpoint": f"/api/agents/{ag.id}/invoke"}),
+                capability=payload.capability,
+                params=payload.params,
+            )
+            source_site = payload.source_site or f"{parsed.netloc}/partner/{token}"
+            if isinstance(res, dict):
+                res["source_site"] = source_site
+            return {
+                "agent_id": target_agent_id,
+                "capability": payload.capability,
+                "source_site": source_site,
+                "endpoint": payload.endpoint,
+                "ok": ok,
+                "latency_ms": lat,
+                "result": res,
+                "error": err,
+            }
+
+    return invoke_remote_endpoint(
+        endpoint=payload.endpoint,
+        capability=payload.capability,
+        params=payload.params,
+        agent_id=payload.agent_id,
+        source_site=payload.source_site,
+    )
+
+
+@app.post("/api/demo-partner", status_code=status.HTTP_201_CREATED)
+def create_demo_partner(request: Request):
+    """One-click generate a live callable Partner Site B manifest & agent endpoints for cross-site demo."""
+    token = f"demo-{secrets.token_hex(3)}"
+    agents_map = _build_partner_agents(token)
+    DEMO_PARTNERS[token] = agents_map
+
+    base_url = str(request.base_url).rstrip("/")
+    partner_url = f"{base_url}/partner/{token}"
+    manifest_url = f"{partner_url}/.well-known/agent-network.json"
+    agents_list = list(agents_map.values())
+    sample_agent = agents_list[0]
+
+    return {
+        "ok": True,
+        "token": token,
+        "partner_url": partner_url,
+        "manifest_url": manifest_url,
+        "source_site": f"{urllib.parse.urlparse(base_url).netloc}/partner/{token}",
+        "sample_invoke_url": f"{base_url}{sample_agent.endpoint}",
+        "agents": [
+            {
+                "id": a.id,
+                "name": a.name,
+                "capabilities": a.capabilities,
+                "endpoint": f"{base_url}{a.endpoint}",
+                "trust_score": a.trust_score,
+            }
+            for a in agents_list
+        ],
+    }
+
+
+@app.get("/partner/{token}/.well-known/agent-network.json")
+def get_partner_manifest(token: str, request: Request):
+    agents_map = _get_partner_agents(token)
+    base_url = str(request.base_url).rstrip("/")
+    manifest_data = generate_agent_network_manifest(
+        list(agents_map.values()),
+        base_url=base_url,
+        network_name=f"partner-{token}",
+        site_name=f"AgentBazaar Partner Site ({token})",
+        site_description="Callable Partner Site B demo node for cross-site Open Agentic Web invocation",
+    )
+    return JSONResponse(
+        content=manifest_data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+
+
+@app.post("/partner/{token}/agents/{agent_id}/invoke")
+def invoke_partner_agent(token: str, agent_id: str, payload: InvokeRequest, request: Request):
+    agents_map = _get_partner_agents(token)
+    if agent_id not in agents_map:
+        raise HTTPException(status_code=404, detail=f"Partner agent '{agent_id}' not found")
+    ag = agents_map[agent_id]
+    # Run using local rule engine (avoiding self-HTTP loop)
+    local_ag = Agent(**{**ag.model_dump(), "endpoint": f"/api/agents/{ag.id}/invoke"})
+    ok, latency_ms, result, err = execute_agent_capability(
+        agent=local_ag, capability=payload.capability, params=payload.params
+    )
+    source_site = f"{urllib.parse.urlparse(str(request.base_url)).netloc}/partner/{token}"
+    if isinstance(result, dict):
+        result["source_site"] = source_site
+    return {
+        "agent_id": agent_id,
+        "capability": payload.capability,
+        "source_site": source_site,
+        "ok": ok,
+        "latency_ms": latency_ms,
+        "result": result,
+        "error": err,
+    }
 
 
 @app.post("/api/runs", status_code=status.HTTP_201_CREATED)
@@ -185,6 +402,7 @@ def reset_demo_data():
 
 # Serve root index.html
 @app.get("/")
+@app.head("/", include_in_schema=False)
 def serve_index():
     index_file = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_file):
