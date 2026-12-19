@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688.svg)](https://fastapi.tiangolo.com)
 [![Zero-Paid-API](https://img.shields.io/badge/Zero--Paid--API-100%25%20Offline%20Ready-success.svg)](#零付费本地引擎与-byo-llm)
-[![Tests](https://img.shields.io/badge/Tests-26%20Passed-brightgreen.svg)](#自动化测试-automated-testing)
+[![Tests](https://img.shields.io/badge/Tests-31%20Passed-brightgreen.svg)](#自动化测试-automated-testing)
 [![Coverage](https://img.shields.io/badge/Spec%20Coverage-100%25%20Audited-1e4d3a.svg)](COVERAGE.md)
 [![Judges](https://img.shields.io/badge/Judges-Quickstart%20Guide-d97706.svg)](JUDGES.md)
 
@@ -13,19 +13,21 @@
 
 ## 📊 对照实验核心结果 (Controlled Experiment Benchmark)
 
-在相同 30 项多智能体协作任务（10 项比价 + 10 项订单追踪 + 10 项服务预约）与相同 9 个智能体生态（6 个已验真本地商家 + 3 个真实 HTTP 降级/未验真外部节点）上，对比**无信任排序串行基线 (Baseline)** 与 **AgentBazaar（三维信任排序 + 并行调度）**：
+在相同 **60 项多智能体协作任务**（20 项比价 + 20 项订单追踪 + 20 项服务预约）与相同 **10 个智能体生态**（6 个已验真本地商家 + 4 个真实 HTTP 降级/未验真/突发故障节点）上，对比**延迟优先+单次重试强基线 (Latency-Greedy + 1-Retry Baseline)** 与 **AgentBazaar（三维信任 + Manifest 验真 + 连续失败衰减/熔断 + 并行调度）**：
 
-| 指标 (Metric) | Baseline（无信任排序串行） | AgentBazaar（信任过滤 + 并行） | 实测变化 |
+| 指标 (Metric) | 强基线（延迟优先 + 1 次重试串行） | AgentBazaar（信任 + 验真 + 熔断 + 并行） | 实测变化 |
 |---|---:|---:|---|
-| 任务完成率 (Task Success Rate) | 86.7% (26/30) | **100.0% (30/30)** | **+13.3 pp** |
-| 单次调用错误率 (Invocation Error Rate) | 20.0% (10/50) | **0.0% (0/70)** | **-20.0 pp** |
-| 劣质/未验真节点命中率 (Degraded Node Hits) | 36.0% (18/50) | **0.0% (0/70)** | **-36.0 pp** |
-| 平均端到端耗时 (Mean Latency) | 344.1 ms | **115.6 ms** | **2.98× faster** |
-| 中位耗时 (p50 Latency) | 182.2 ms | **114.9 ms** | **-36.9%** |
-| 比价平均最优总价 (Avg Best Quote) | ¥194.4 | **¥183.9** | **省 5.4%** |
+| 任务完成率 (Task Success Rate) | 93.3% (56/60) | **100.0% (60/60)** | **+6.7 pp** |
+| 单次调用错误率 (Invocation Error Rate) | 30.4% (35/115) | **1.4% (2/140)** | **-29.0 pp** |
+| 劣质/故障节点命中率 (Degraded Node Hits) | 42.6% (49/115) | **2.9% (4/140)** | **-39.7 pp** |
+| 平均端到端耗时 (Mean Latency) | 340.5 ms | **130.5 ms** | **2.61× faster** |
+| 中位耗时 (p50 Latency) | 339.6 ms | **114.0 ms** | **-66.4%** |
+| 尾延迟 (p95 Tail Latency) | 875.5 ms | **213.4 ms** | **4.10× faster** |
+| 比价平均最优总价 (Avg Best Quote) | ¥176.9 | **¥168.3** | **省 4.9%** |
+| 总调用扇出次数 (Total Invocations) | 115 | 140 | +21.7% 扇出 |
 | 付费 API 成本 (Paid API Cost) | $0.00 | **$0.00** | 零外部付费 |
 
-> **方法说明与诚实披露 (Method & Limitations):** 可通过 `python3 experiment.py` 一键复现（结果写入 [`experiment_results.json`](experiment_results.json)）。实验在隔离的临时 SQLite 数据库运行，3 个劣质节点为本地 `ThreadingHTTPServer` 真实 HTTP 端点（分别模拟 70% 502 超时、650ms 50% 503 过载与 80% 签名拒绝）。AgentBazaar 通过 `evaluate_source_verifiability` 在首次发现阶段即识别出这 3 个端点缺乏有效 `/.well-known/agent-network.json` 验真（初始信任分 73 < 已验真商家 84–95），从而实现 0 命中。**局限性披露：** (1) 6 个种子商家由本地确定性规则引擎模拟，非真实商家 ERP；(2) 若一个**已通过域名验真**的高分节点在运行期突然宕机，仍需经历 1–3 次失败调用使 `calls_ok / calls_total` 下降后才会触发 `<50` 信任拦截；(3) `compare-price` 并行查询最多 4 个节点（总请求数 70 次 vs 基线 50 次），以更高扇出换取更低端到端延迟与更优价格。
+> **方法说明与诚实披露 (Method & Limitations):** 可通过 `python3 experiment.py` 一键复现（结果写入 [`experiment_results.json`](experiment_results.json)）。实验在隔离的临时 SQLite 数据库运行，4 个异常节点均为本地 `ThreadingHTTPServer` 真实 HTTP 端点：3 个未验真节点（70% 502 超时 / 650ms 50% 503 过载 / 80% 签名拒绝）与 1 个**已通过验真且有 15 次健康记录、但第 3 次调用起突发宕机 (500 Brownout)** 的节点。AgentBazaar 在发现阶段即 0 命中屏蔽了 3 个未验真节点；面对高分节点的突发宕机，AgentBazaar 在经历 **2 次真实失败探测**（占总调用 `1.4%`）后通过连续失败衰减（`recent_fail_streak >= 2` 扣分、`>= 3` 触发熔断）将其隔离出候选池，后续 56 项任务再未受其拖累。**局限性披露：** (1) 6 个种子商家由本地确定性规则引擎与商品目录驱动，非真实商家 ERP；(2) `compare-price` 并行查询最多 4 个可信节点，使总请求数从基线的 115 次增至 140 次（+21.7% 扇出开销），以可控的并发请求换取显著更低的尾延迟与 100% 完成率；(3) 已验真节点突发宕机时仍需 2–3 次失败探测才会触发降权与熔断。
 
 ---
 
@@ -50,18 +52,18 @@ AgentBazaar 同时解决了两大关键瓶颈：
 - 任何注册的商家智能体会自动生成符合规范的机器可读清单，统一发布在 `/.well-known/agent-network.json`。
 - 外部自治智能体无需注册或登录，直接通过标准 HTTP GET 即可检索全部商家开放的能力端点（如 `price.quote`、`stock.check`、`order.status`、`appointment.book`）。
 
-### 2. 原创三维去中心化信任评分（Tri-Signal Trust Registry）
+### 2. 原创三维去中心化信任评分与熔断保护（Tri-Signal Trust & Circuit Breaker）
 每个智能体拥有 0–100 的透明信任分，由三项不可篡改的客观信号合成：
-- **来源可验证性 (0–30分)**：校验 Manifest 可访问性、Endpoint 域名一致性与签名凭据；
-- **历史调用成功率 (0–40分)**：基于实际调用日志动态计算 `round(40 * calls_ok / calls_total)`；
-- **响应延迟分位数 (0–30分)**：基于真实请求的 p50 往返耗时进行阶梯计分（p50 < 200ms 得满分 30 分，> 2000ms 归零）。
-- 评分细项与历史样本在前端公开展示，低于安全阈值的智能体在调用前会显示风险提示。
+- **来源可验证性 (0–30分)**：校验 Manifest 可访问性、Endpoint 域名一致性与 SHA-256 签名凭据；
+- **历史调用成功率 (0–40分)**：基于实际调用日志动态计算 `round(40 * calls_ok / calls_total)`，并在连续失败 `>= 2` 次时施加近期衰减惩罚；连续失败 `>= 3` 次自动开启**熔断保护 (`circuit_open`)**；
+- **响应延迟分位数 (0–30分)**：基于真实请求的 p50 往返耗时进行阶梯计分（p50 <= 200ms 得满分 30 分，>= 2000ms 归零）。
+- 评分细项与历史样本在前端公开展示，低分、未验真或熔断中的智能体在调用前会显示风险提示并在多智能体编排中自动故障转移。
 
 ### 3. 浏览器内多智能体协同运行时 (In-Browser Agent Runtime)
 演示台内置轻量级协同调度引擎，支持三种典型实体商家协作场景：
-- **多商家并行比价 (`compare-price`)**：用户输入商品名称与数量，调度器自动在注册表中发现具备 `price.quote` 能力的多个商家智能体，校验信任分后并行发起询价并对比最优总价；
-- **跨店订单协同追踪 (`track-order`)**：输入订单号，主调物流智能体与跨商家前置仓协同查询，合成完整的流转时间线；
-- **端到端服务预约与核验 (`book-appointment`)**：选择服务与时间段，校验营业排期后锁定名额，生成受信任的 `AB-XXXXXX` 数字核验通行证。
+- **多商家并行比价 (`compare-price`)**：结合商家上架商品目录 (`catalog`)、库存校验与并行询价，过滤低分/未验真节点后对比最优总价与节省金额；
+- **跨店订单协同追踪 (`track-order`)**：支持按订单前缀（如 `ORD-TEA-*`、`ORD-CAFE-*`）路由至对应商家并在节点故障时自动切换备选节点，合成流转时间线；
+- **端到端服务预约与营业时间校验 (`book-appointment`)**：实时校验预约时段是否处于商家 `hours` 营业时间内，拦截非营业时间预约并生成 `AB-XXXXXX` 数字核验通行证。
 - **人机协同可控性 (Human-in-the-Loop)**：支持协作过程的**暂停 (Pause)**、**单步执行 (Step Next)** 与**人类接管 (Takeover)**。
 
 ### 4. 跨站互联与网状发现 (Agent-to-Agent Mesh)
@@ -153,10 +155,10 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖范围包括（共 26 项）：
-1. **信任评分与来源验真单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零)、边界截断、Manifest SHA-256 签名防篡改、外部未验真端点降分及调用历史轨迹记录；
-2. **规则引擎与并发调度测试 (`test_engine.py`)**：验证同商品重复调用的幂等性、确定性库存派生、预约数字通行证、非法能力校验及比价场景下的并发调用与低信任节点 (`<50`) 拦截；
-3. **API 端点与前端完整性集成测试 (`test_api.py`)**：使用 FastAPI TestClient 全流程覆盖健康检查、注册、排序检索、试调用、Manifest 签名校验、信任历史曲线、一键生成 Partner Site B 跨站发现与调用、协作场景及零 CDN 前端组件校验。
+测试覆盖范围包括（共 31 项）：
+1. **信任评分、来源验真与熔断单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零)、边界截断、Manifest SHA-256 签名防篡改、外部未验真端点降分、调用历史轨迹及连续失败 3 次触发熔断与恢复；
+2. **规则引擎、目录定价与并发调度测试 (`test_engine.py`)**：验证同商品重复调用幂等性、商家自定义目录 (`catalog`) 单价/库存驱动、营业时间校验拦截非营业时段预约、订单前缀路由与熔断故障转移、非法能力校验及比价并发调用与低信任节点 (`<50`) 拦截；
+3. **API 端点与前端完整性集成测试 (`test_api.py`)**：使用 FastAPI TestClient 全流程覆盖健康检查、带目录注册、排序检索、试调用、Manifest 签名校验、信任历史曲线、一键生成 Partner Site B 跨站发现与调用、协作场景及零 CDN 前端组件校验。
 
 ---
 

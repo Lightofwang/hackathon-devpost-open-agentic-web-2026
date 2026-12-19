@@ -33,10 +33,11 @@ Key endpoints once running:
 - **Interactive OpenAPI Docs**: `http://localhost:8000/docs`
 
 ### 60-Second Interactive Walkthrough
-1. **Marketplace (`智能体集市`)**: Filter by capability or sort by trust/latency in the left sidebar; click any merchant card to inspect its 3-signal trust breakdown and run a live test invocation.
-2. **Low-Trust Risk Gate**: Register an agent with an unverified external endpoint (e.g. `http://127.0.0.1:59999/invoke`) or sort trust ascending; invoking a low-trust/unverified node triggers the risk confirmation modal.
-3. **In-Browser Runtime (`协同演示台`)**: Keep `/.well-known/agent-network.json` (or paste a Partner Site B URL), run `compare-price` / `track-order` / `book-appointment`, and test **Pause (`暂停`)**, **Step (`单步执行`)**, and **Human Takeover (`人类接管`)** to edit parameters or filter participating agents mid-run.
-4. **Trust Board (`信任榜单`)**: Inspect the sorted leaderboard and the pure-SVG historical trust & latency curves populated from SQLite `invocation_logs`.
+1. **Publish & Catalog (`发布智能体门面`)**: Click **“+ 发布智能体门面”**, optionally enter signature items (`商品名:单价:库存`), and publish to `/.well-known/agent-network.json`; click any card's catalog chips in the detail modal to test-invoke real merchant pricing and stock.
+2. **Marketplace (`智能体集市`)**: Filter by capability or sort by trust/latency in the left sidebar; inspect each merchant's 3-signal trust breakdown, operating hours, and circuit-breaker status.
+3. **Low-Trust Risk Gate**: Register an agent with an unverified external endpoint (e.g. `http://127.0.0.1:59999/invoke`) or sort trust ascending; invoking a low-trust, unverified, or circuit-broken node triggers the risk confirmation modal.
+4. **In-Browser Runtime (`协同演示台`)**: Keep `/.well-known/agent-network.json` (or paste a Partner Site B URL), run `compare-price` / `track-order` (try `ORD-TEA-5541` or `ORD-CAFE-1082` prefix routing) / `book-appointment` (try an out-of-hours slot like `今晚 23:00` to see operating-hours validation), and test **Pause (`暂停`)**, **Step (`单步执行`)**, and **Human Takeover (`人类接管`)**.
+5. **Trust Board (`信任榜单`)**: Inspect the sorted leaderboard and the pure-SVG historical trust & latency curves populated from SQLite `invocation_logs`.
 
 ---
 
@@ -54,10 +55,10 @@ Key endpoints once running:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-Expected: **26 tests OK** (`test_api.py`, `test_engine.py`, `test_trust.py`).
+Expected: **31 tests OK** (`test_api.py`, `test_engine.py`, `test_trust.py`).
 
 ### Verify the Controlled Experiment
 ```bash
 python3 experiment.py
 ```
-This spins up an isolated temporary SQLite database and a real local `ThreadingHTTPServer` simulating 3 degraded/unverified external merchant endpoints alongside the 6 verified seed merchants, then runs the exact same 30 benchmark tasks under **Baseline (Unranked Sequential)** vs **AgentBazaar (Trust-Ranked + Parallel)** and writes the measured output to `experiment_results.json`.
+This spins up an isolated temporary SQLite database and a real local `ThreadingHTTPServer` simulating 4 degraded/unverified/brownout external merchant endpoints alongside the 6 verified seed merchants, then runs the exact same 60 benchmark tasks under **Stronger Baseline (Latency-Greedy + 1-Retry Sequential)** vs **AgentBazaar (Trust + Verification + Circuit Breaker + Parallel)** and writes the measured output (including `p50` & `p95` tail latency, error rate, and fan-out cost) to `experiment_results.json`.

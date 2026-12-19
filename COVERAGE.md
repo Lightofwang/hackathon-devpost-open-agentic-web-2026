@@ -3,16 +3,16 @@
 Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-open-agentic-web-2026/spec.md` (mirror in `SPEC.md`).
 Legend: ✅ Implemented | ⚠️ Partial | ❌ Missing
 
-> **Audit Result:** All gaps identified in the initial audit have been remediated and verified by automated tests (`26/26` passing in `tests/`). Zero incomplete items remain.
+> **Audit Result:** All gaps identified in the initial audit have been remediated and deepened (catalog pricing, consecutive-failure circuit breaker, operating-hours slot validation, order-prefix routing & failover), and verified by automated tests (`31/31` passing in `tests/`). Zero incomplete items remain.
 
 ## 1. Core Features
 
 | Spec Requirement | Status | Code Evidence |
 |---|---|---|
-| 1.1 Merchant publish form (name, description, capabilities, endpoint, price_range, hours) | ✅ | `static/index.html` (`#modal-register`, `#form-register-agent`), `static/app.js` (`handleRegisterSubmit`), `app/main.py` (`create_agent`), `app/registry.py` (`AgentRegistry.create_agent`) |
+| 1.1 Merchant publish form (name, description, capabilities, endpoint, price_range, hours, optional catalog) | ✅ | `static/index.html` (`#modal-register`, `#reg-catalog`), `static/app.js` (`handleRegisterSubmit`), `app/main.py` (`create_agent`), `app/registry.py` (`AgentRegistry.create_agent`) |
 | 1.2 Auto-generated Open Agentic Web manifest at `/.well-known/agent-network.json` with integrity signature | ✅ | `app/main.py` (`get_manifest`), `app/manifest.py` (`generate_agent_network_manifest`, `compute_manifest_signature`) |
 | 1.3 Registry search & sort by capability, keyword, trust score | ✅ | `app/registry.py` (`AgentRegistry.list_agents` with `capability`, `q`, `sort`), `app/main.py` (`list_agents`), `static/app.js` (`filterByCapability`, `onSearchInput`, `onSortChange`) |
-| 2.1 Trust score (0–100) from 3 verifiable signals: source verification, historical success rate, latency percentile | ✅ | `app/registry.py` (`calculate_trust_score`, `create_agent`), `app/manifest.py` (`evaluate_source_verifiability` verifies local/domain/external manifest & SHA-256 signature) |
+| 2.1 Trust score (0–100) from 3 verifiable signals + recency failure decay & circuit breaker | ✅ | `app/registry.py` (`calculate_trust_score`, `record_invocation` sets `circuit_open` at >=3 failures), `app/manifest.py` (`evaluate_source_verifiability` verifies local/domain/external manifest & SHA-256 signature) |
 | 2.2 Transparent trust breakdown in detail view + risk warning before invoking low-score agents | ✅ | `static/app.js` (`openAgentDetail`, `isLowTrustAgent`, `confirmRiskyAgentInvoke`, `resolveRiskWarning`), `static/index.html` (`#modal-risk-warning`), wired into detail invoke, cross-site invoke, and browser runtime |
 | 3.1 In-browser JS runtime loads local or pasted external `agent-network.json` and runs multi-agent workflow | ✅ | `static/app.js` (`startRun` fetches `/.well-known/agent-network.json` or external URL via `/api/discover` and executes real HTTP calls step-by-step), `static/index.html` (`#play-manifest-url`) |
 | 3.2 Three demo scenarios: parallel `compare-price`, `track-order`, `book-appointment` | ✅ | `app/engine.py` (`run_orchestration` uses `ThreadPoolExecutor` for parallel `compare-price`), `static/app.js` (`startRun` uses `Promise.all` for parallel `compare-price`, plus `track-order` & `book-appointment`) |
@@ -55,7 +55,7 @@ Legend: ✅ Implemented | ⚠️ Partial | ❌ Missing
 | Zero-paid-API local engine + optional BYO LLM | ✅ | `app/engine.py`, `static/app.js` (`callBYOLLM`) |
 | Open-source license | ✅ | `LICENSE` |
 | One-command launch + 6 seed agents | ✅ | `app/main.py`, `app/seed.py` |
-| Local p50 < 300ms & no external CDN | ✅ | `tests/test_api.py` (`test_frontend_ui_completeness_and_zero_cdn`), `experiment.py` (114.9 ms p50) |
-| Automated `unittest` suite | ✅ | `tests/test_api.py`, `tests/test_engine.py`, `tests/test_trust.py` (26 tests passing) |
+| Local p50 < 300ms & no external CDN | ✅ | `tests/test_api.py` (`test_frontend_ui_completeness_and_zero_cdn`), `experiment.py` (114.0 ms p50, 213.4 ms p95) |
+| Automated `unittest` suite | ✅ | `tests/test_api.py`, `tests/test_engine.py`, `tests/test_trust.py` (31 tests passing) |
 
 **Incomplete Items Remaining:** 0 (✅ 26 / 26 audited requirements implemented and verified).
