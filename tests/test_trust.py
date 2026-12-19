@@ -145,6 +145,28 @@ class TestTrustScore(unittest.TestCase):
             self.assertFalse(after_hist[-1]["ok"])
             self.assertEqual(after_hist[-1]["latency_ms"], 1500)
 
+    def test_circuit_breaker_on_consecutive_failures_and_recovery(self):
+        """3 consecutive failures on a previously high-trust agent must trip circuit_open and decay trust."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "circuit.db"))
+            initial = reg.get_agent("shop-tea-001")
+            self.assertFalse(initial.circuit_open)
+            self.assertGreaterEqual(initial.trust_score, 80)
+
+            for _ in range(3):
+                reg.record_invocation("shop-tea-001", ok=False, latency_ms=300)
+
+            tripped = reg.get_agent("shop-tea-001")
+            self.assertTrue(tripped.circuit_open)
+            self.assertEqual(tripped.recent_fail_streak, 3)
+            self.assertLess(tripped.trust_score, initial.trust_score - 25)
+
+            # One successful recovery call clears the circuit breaker
+            reg.record_invocation("shop-tea-001", ok=True, latency_ms=140)
+            recovered = reg.get_agent("shop-tea-001")
+            self.assertFalse(recovered.circuit_open)
+            self.assertEqual(recovered.recent_fail_streak, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

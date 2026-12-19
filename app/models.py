@@ -4,6 +4,13 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+class CatalogItem(BaseModel):
+    item: str
+    unit_price: int = Field(ge=1)
+    stock: int = Field(default=20, ge=0)
+    unit: str = "份"
+
+
 class TrustBreakdown(BaseModel):
     verifiable: int = Field(default=30, ge=0, le=30, description="Manifest and domain verification (0-30)")
     success_rate: int = Field(default=40, ge=0, le=40, description="Call success rate (0-40)")
@@ -18,12 +25,15 @@ class Agent(BaseModel):
     endpoint: str
     price_range: str = "¥50–¥500"
     hours: str = "09:00–21:00"
+    catalog: List[CatalogItem] = Field(default_factory=list)
     trust_score: int = 100
     trust_breakdown: TrustBreakdown = Field(default_factory=TrustBreakdown)
     calls_total: int = 0
     calls_ok: int = 0
     p50_latency_ms: int = 150
     latencies: List[int] = Field(default_factory=list)
+    recent_fail_streak: int = 0
+    circuit_open: bool = False
 
 
 class AgentCreate(BaseModel):
@@ -33,6 +43,7 @@ class AgentCreate(BaseModel):
     price_range: Optional[str] = "¥50–¥500"
     hours: Optional[str] = "09:00–21:00"
     endpoint: Optional[str] = None
+    catalog: List[CatalogItem] = Field(default_factory=list)
 
 
 class AgentSummary(BaseModel):

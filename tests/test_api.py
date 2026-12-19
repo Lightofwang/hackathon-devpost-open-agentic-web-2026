@@ -248,6 +248,31 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertEqual(ci["source_site"], disc["source_site"])
         self.assertIn("total", ci["result"])
 
+    def test_create_agent_with_catalog_and_quote(self):
+        """POST /api/agents with catalog persists catalog and serves real listed price."""
+        payload = {
+            "name": "山野小茶馆",
+            "description": "高山茶直供",
+            "capabilities": ["price.quote", "stock.check"],
+            "catalog": [{"item": "高山金萱", "unit_price": 155, "stock": 9, "unit": "罐"}],
+        }
+        res = self.client.post("/api/agents", json=payload)
+        self.assertEqual(res.status_code, 201)
+        created = res.json()
+        self.assertEqual(len(created["catalog"]), 1)
+        self.assertEqual(created["catalog"][0]["unit_price"], 155)
+
+        res_inv = self.client.post(
+            f"/api/agents/{created['id']}/invoke",
+            json={"capability": "price.quote", "params": {"item": "高山金萱", "quantity": 2}},
+        )
+        self.assertEqual(res_inv.status_code, 200)
+        inv = res_inv.json()
+        self.assertTrue(inv["ok"])
+        self.assertEqual(inv["result"]["unit_price"], 155)
+        self.assertEqual(inv["result"]["total"], 310)
+        self.assertEqual(inv["result"]["stock_qty"], 9)
+
     def test_frontend_ui_completeness_and_zero_cdn(self):
         """Root HTML must include all required UI elements and zero external CDN links."""
         res = self.client.get("/")
@@ -263,6 +288,9 @@ class TestAPIEndpoints(unittest.TestCase):
             "btn-gen-partner",
             "btn-cross-compare",
             "modal-risk-warning",
+            "reg-catalog",
+            "modal-agent-catalog",
+            "toast-container",
         ]
         for elem_id in required_ids:
             self.assertIn(elem_id, html)

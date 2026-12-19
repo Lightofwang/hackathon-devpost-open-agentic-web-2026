@@ -54,10 +54,12 @@ def generate_agent_network_manifest(
                 "trust_score": a.trust_score,
                 "price_range": a.price_range,
                 "hours": a.hours,
+                "catalog": [c.model_dump() for c in (a.catalog or [])],
                 "verification": {
                     "verifiable_score": a.trust_breakdown.verifiable,
                     "success_rate_score": a.trust_breakdown.success_rate,
                     "latency_score": a.trust_breakdown.latency,
+                    "circuit_open": a.circuit_open,
                 },
             }
         )

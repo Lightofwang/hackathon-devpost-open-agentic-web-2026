@@ -523,6 +523,10 @@
             </div>
           </div>
           <div class="form-group">
+            <label>招牌商品与参考价（可选，每行格式：<code>商品名:单价</code> 或 <code>商品名:单价:库存</code>）</label>
+            <textarea id="reg-catalog" class="form-input" rows="2" placeholder="例：手冲耶加雪菲 250g: 78: 25&#10;挂耳咖啡礼盒: 48: 40"></textarea>
+          </div>
+          <div class="form-group">
             <label>调用 Endpoint (默认自动生成本地端点)</label>
             <input type="text" id="reg-endpoint" class="form-input" placeholder="留空则自动注册至 /api/agents/{id}/invoke">
           </div>
@@ -601,7 +605,9 @@
             <span>成功调用: <strong id="modal-stat-ok">121</strong></span>
             <span>中位延迟: <strong id="modal-stat-p50">210ms</strong></span>
             <span>价格区间: <strong id="modal-stat-price">¥50–¥500</strong></span>
+            <span>营业时间: <strong id="modal-stat-hours">09:00–21:00</strong></span>
           </div>
+          <div id="modal-agent-catalog" class="catalog-preview-row" style="display:none;"></div>
         </div>
 
         <!-- Interactive Test Invoke Form -->
@@ -674,6 +680,8 @@
       </div>
     </div>
   </footer>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="/static/app.js"></script>
 </body>

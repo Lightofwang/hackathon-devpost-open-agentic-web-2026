@@ -10,7 +10,7 @@ import statistics
 import time
 from typing import Dict, List, Optional, Tuple
 from app.manifest import evaluate_source_verifiability
-from app.models import Agent, AgentCreate, TrustBreakdown, Run, RunStep
+from app.models import Agent, AgentCreate, CatalogItem, TrustBreakdown, Run, RunStep
 from app.seed import SEED_AGENTS
 
 DEFAULT_DB_PATH = os.path.join(
@@ -19,12 +19,16 @@ DEFAULT_DB_PATH = os.path.join(
 
 
 def calculate_trust_score(
-    verifiable: int, calls_ok: int, calls_total: int, p50_latency_ms: int
+    verifiable: int,
+    calls_ok: int,
+    calls_total: int,
+    p50_latency_ms: int,
+    recent_fail_streak: int = 0,
 ) -> Tuple[int, TrustBreakdown]:
     """Calculate trust score (0-100) and its 3 breakdown components.
 
     - verifiable (0-30): Manifest and domain verification
-    - success_rate (0-40): calls_ok / calls_total ratio
+    - success_rate (0-40): calls_ok / calls_total ratio (with recency decay on >=2 consecutive failures)
     - latency (0-30): based on p50 latency (<200ms = 30, >2000ms = 0)
     """
     v_score = max(0, min(30, int(verifiable)))
@@ -34,6 +38,10 @@ def calculate_trust_score(
     else:
         ratio = max(0.0, min(1.0, float(calls_ok) / float(calls_total)))
         s_score = int(round(40 * ratio))
+
+    if recent_fail_streak >= 2:
+        streak_penalty = min(35, (int(recent_fail_streak) - 1) * 15)
+        s_score = max(0, s_score - streak_penalty)
 
     if p50_latency_ms <= 200:
         l_score = 30
@@ -84,10 +92,22 @@ class AgentRegistry:
                     calls_total INTEGER NOT NULL,
                     calls_ok INTEGER NOT NULL,
                     p50_latency_ms INTEGER NOT NULL,
-                    latencies TEXT NOT NULL
+                    latencies TEXT NOT NULL,
+                    catalog TEXT NOT NULL DEFAULT '[]',
+                    recent_fail_streak INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            # Safe schema migration for existing SQLite databases
+            existing_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(agents)").fetchall()
+            }
+            if "catalog" not in existing_cols:
+                conn.execute("ALTER TABLE agents ADD COLUMN catalog TEXT NOT NULL DEFAULT '[]'")
+            if "recent_fail_streak" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE agents ADD COLUMN recent_fail_streak INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -160,8 +180,8 @@ class AgentRegistry:
                     id, name, description, capabilities, endpoint,
                     price_range, hours, trust_score, verifiable_score,
                     success_rate_score, latency_score, calls_total,
-                    calls_ok, p50_latency_ms, latencies
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    calls_ok, p50_latency_ms, latencies, catalog, recent_fail_streak
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     s["id"],
@@ -179,6 +199,8 @@ class AgentRegistry:
                     s["calls_ok"],
                     s["p50_latency_ms"],
                     json.dumps(s.get("latencies", [s["p50_latency_ms"]])),
+                    json.dumps(s.get("catalog", []), ensure_ascii=False),
+                    0,
                 ),
             )
         conn.commit()
@@ -192,6 +214,12 @@ class AgentRegistry:
             self._seed_initial_data(conn)
 
     def _row_to_agent(self, row: sqlite3.Row) -> Agent:
+        raw_catalog = json.loads(row["catalog"]) if "catalog" in row.keys() and row["catalog"] else []
+        catalog_items = [
+            c if isinstance(c, CatalogItem) else CatalogItem(**c)
+            for c in raw_catalog
+        ]
+        streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row.keys() else 0
         return Agent(
             id=row["id"],
             name=row["name"],
@@ -200,6 +228,7 @@ class AgentRegistry:
             endpoint=row["endpoint"],
             price_range=row["price_range"],
             hours=row["hours"],
+            catalog=catalog_items,
             trust_score=row["trust_score"],
             trust_breakdown=TrustBreakdown(
                 verifiable=row["verifiable_score"],
@@ -210,6 +239,8 @@ class AgentRegistry:
             calls_ok=row["calls_ok"],
             p50_latency_ms=row["p50_latency_ms"],
             latencies=json.loads(row["latencies"]),
+            recent_fail_streak=streak,
+            circuit_open=streak >= 3,
         )
 
     def list_agents(
@@ -279,6 +310,10 @@ class AgentRegistry:
             p50_latency_ms=p50,
         )
 
+        catalog_json = json.dumps(
+            [c.model_dump() for c in (payload.catalog or [])], ensure_ascii=False
+        )
+
         with self._conn() as conn:
             conn.execute(
                 """
@@ -286,8 +321,8 @@ class AgentRegistry:
                     id, name, description, capabilities, endpoint,
                     price_range, hours, trust_score, verifiable_score,
                     success_rate_score, latency_score, calls_total,
-                    calls_ok, p50_latency_ms, latencies
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    calls_ok, p50_latency_ms, latencies, catalog, recent_fail_streak
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
@@ -305,6 +340,8 @@ class AgentRegistry:
                     calls_ok,
                     p50,
                     json.dumps([p50]),
+                    catalog_json,
+                    0,
                 ),
             )
             conn.commit()
@@ -327,12 +364,15 @@ class AgentRegistry:
 
             p50_latency_ms = int(statistics.median(latencies))
             verifiable = row["verifiable_score"]
+            prev_streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row.keys() else 0
+            recent_fail_streak = 0 if ok else (prev_streak + 1)
 
             score, breakdown = calculate_trust_score(
                 verifiable=verifiable,
                 calls_ok=calls_ok,
                 calls_total=calls_total,
                 p50_latency_ms=p50_latency_ms,
+                recent_fail_streak=recent_fail_streak,
             )
 
             conn.execute(
@@ -345,7 +385,8 @@ class AgentRegistry:
                     verifiable_score = ?,
                     success_rate_score = ?,
                     latency_score = ?,
-                    latencies = ?
+                    latencies = ?,
+                    recent_fail_streak = ?
                 WHERE id = ?
                 """,
                 (
@@ -357,6 +398,7 @@ class AgentRegistry:
                     breakdown.success_rate,
                     breakdown.latency,
                     json.dumps(latencies),
+                    recent_fail_streak,
                     agent_id,
                 ),
             )

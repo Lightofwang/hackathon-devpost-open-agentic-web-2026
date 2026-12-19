@@ -103,6 +103,30 @@ def get_manifest(request: Request):
     )
 
 
+def _serialize_agent(agent: Agent, history: Optional[list] = None) -> Dict[str, Any]:
+    """Serialize an Agent model cleanly for REST responses."""
+    data = {
+        "id": agent.id,
+        "name": agent.name,
+        "description": agent.description,
+        "capabilities": agent.capabilities,
+        "endpoint": agent.endpoint,
+        "price_range": agent.price_range,
+        "hours": agent.hours,
+        "catalog": [c.model_dump() for c in (agent.catalog or [])],
+        "trust_score": agent.trust_score,
+        "trust_breakdown": agent.trust_breakdown.model_dump(),
+        "calls_total": agent.calls_total,
+        "calls_ok": agent.calls_ok,
+        "p50_latency_ms": agent.p50_latency_ms,
+        "recent_fail_streak": agent.recent_fail_streak,
+        "circuit_open": agent.circuit_open,
+    }
+    if history is not None:
+        data["history"] = history
+    return data
+
+
 @app.get("/api/agents")
 def list_agents(
     capability: Optional[str] = Query(None, description="Filter by capability name"),
@@ -110,25 +134,7 @@ def list_agents(
     sort: str = Query("trust_score", description="Sort field: trust_score, trust_asc, latency, calls"),
 ):
     agents = registry.list_agents(capability=capability, q=q, sort=sort)
-    return {
-        "agents": [
-            {
-                "id": a.id,
-                "name": a.name,
-                "description": a.description,
-                "capabilities": a.capabilities,
-                "endpoint": a.endpoint,
-                "price_range": a.price_range,
-                "hours": a.hours,
-                "trust_score": a.trust_score,
-                "trust_breakdown": a.trust_breakdown.model_dump(),
-                "calls_total": a.calls_total,
-                "calls_ok": a.calls_ok,
-                "p50_latency_ms": a.p50_latency_ms,
-            }
-            for a in agents
-        ]
-    }
+    return {"agents": [_serialize_agent(a) for a in agents]}
 
 
 @app.post("/api/agents", status_code=status.HTTP_201_CREATED)
@@ -137,20 +143,7 @@ def create_agent(payload: AgentCreate, request: Request):
     agent = registry.create_agent(payload, base_url=base_url)
     if not agent:
         raise HTTPException(status_code=500, detail="Failed to create agent")
-    return {
-        "id": agent.id,
-        "name": agent.name,
-        "description": agent.description,
-        "capabilities": agent.capabilities,
-        "endpoint": agent.endpoint,
-        "price_range": agent.price_range,
-        "hours": agent.hours,
-        "trust_score": agent.trust_score,
-        "trust_breakdown": agent.trust_breakdown.model_dump(),
-        "calls_total": agent.calls_total,
-        "calls_ok": agent.calls_ok,
-        "p50_latency_ms": agent.p50_latency_ms,
-    }
+    return _serialize_agent(agent)
 
 
 @app.get("/api/agents/{agent_id}")
@@ -159,21 +152,7 @@ def get_agent_detail(agent_id: str):
     if not agent:
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     history = registry.get_agent_history(agent_id, limit=20)
-    return {
-        "id": agent.id,
-        "name": agent.name,
-        "description": agent.description,
-        "capabilities": agent.capabilities,
-        "endpoint": agent.endpoint,
-        "price_range": agent.price_range,
-        "hours": agent.hours,
-        "trust_score": agent.trust_score,
-        "trust_breakdown": agent.trust_breakdown.model_dump(),
-        "calls_total": agent.calls_total,
-        "calls_ok": agent.calls_ok,
-        "p50_latency_ms": agent.p50_latency_ms,
-        "history": history,
-    }
+    return _serialize_agent(agent, history=history)
 
 
 @app.get("/api/trust-history")

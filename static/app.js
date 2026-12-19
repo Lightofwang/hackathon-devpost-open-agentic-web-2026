@@ -35,6 +35,28 @@ const app = {
     demoPartnerData: null,
   },
 
+  escapeHtml(val) {
+    if (val === null || val === undefined) return '';
+    return String(val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  },
+
+  showToast(message, type = 'ok') {
+    const container = document.getElementById('toast-container');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.className = `toast-item ${type === 'warn' ? 'toast-warn' : (type === 'error' ? 'toast-error' : '')}`;
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 4500);
+  },
+
   // Initialize
   async init() {
     this.bindEvents();
@@ -197,32 +219,38 @@ const app = {
         : 100;
 
       const capsHtml = agent.capabilities.map(c => `
-        <span class="cap-badge">${c}</span>
+        <span class="cap-badge">${this.escapeHtml(c)}</span>
       `).join('');
+      const circuitBadge = agent.circuit_open
+        ? `<span class="badge badge-danger" title="连续失败触发熔断">⚡ 熔断保护</span>`
+        : '';
 
       return `
-        <div class="agent-card" onclick="app.openAgentDetail('${agent.id}')">
+        <div class="agent-card" onclick="app.openAgentDetail('${this.escapeHtml(agent.id)}')">
           <div>
             <div class="agent-card-top">
               <div class="agent-card-title">
                 <span class="agent-avatar">${avatar}</span>
                 <div>
-                  <h3>${agent.name}</h3>
-                  <span class="mono-id">${agent.id}</span>
+                  <h3>${this.escapeHtml(agent.name)}</h3>
+                  <span class="mono-id">${this.escapeHtml(agent.id)}</span>
                 </div>
               </div>
-              <span class="trust-badge ${trustClass}">
-                🛡️ ${agent.trust_score} 分
-              </span>
+              <div style="display:flex; flex-direction:column; align-items:flex-end; gap:0.25rem;">
+                <span class="trust-badge ${trustClass}">
+                  🛡️ ${agent.trust_score} 分
+                </span>
+                ${circuitBadge}
+              </div>
             </div>
-            <p class="agent-desc">${agent.description}</p>
+            <p class="agent-desc">${this.escapeHtml(agent.description)}</p>
             <div class="caps-row">${capsHtml}</div>
           </div>
 
           <div class="agent-card-bottom">
             <span>成功率: <strong>${successRate}%</strong> (${agent.calls_ok}/${agent.calls_total})</span>
             <span>p50: <strong>${agent.p50_latency_ms}ms</strong></span>
-            <span>${agent.price_range}</span>
+            <span>${this.escapeHtml(agent.price_range)}</span>
           </div>
         </div>
       `;
@@ -233,7 +261,8 @@ const app = {
   isLowTrustAgent(agent) {
     const score = typeof agent.trust_score === 'number' ? agent.trust_score : 80;
     const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? 30;
-    return score < 50 || verifiable < 15;
+    const circuitOpen = Boolean(agent.circuit_open || agent.verification?.circuit_open);
+    return score < 50 || verifiable < 15 || circuitOpen;
   },
 
   confirmRiskyAgentInvoke(agent) {
@@ -243,10 +272,13 @@ const app = {
     const modal = document.getElementById('modal-risk-warning');
     const detail = document.getElementById('risk-warning-detail');
     const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? '未知';
+    const circuitMsg = (agent.circuit_open || agent.verification?.circuit_open)
+      ? '，且当前处于<strong>连续失败熔断状态</strong>'
+      : '';
     if (detail) {
       detail.innerHTML = `
-        <strong>风险警告：</strong>智能体 <strong>${agent.name || agent.id}</strong> (<code>${agent.id}</code>)
-        当前综合信任分为 <strong>${agent.trust_score} 分</strong>（来源验真得分：${verifiable}/30），
+        <strong>风险警告：</strong>智能体 <strong>${this.escapeHtml(agent.name || agent.id)}</strong> (<code>${this.escapeHtml(agent.id)}</code>)
+        当前综合信任分为 <strong>${agent.trust_score} 分</strong>（来源验真得分：${verifiable}/30${circuitMsg}），
         低于安全推荐阈值（50 分或未通过域名 Manifest 验真）。继续调用存在响应失败或返回不可信数据风险。
       `;
     }
@@ -298,6 +330,25 @@ const app = {
       document.getElementById('modal-stat-ok').innerText = agent.calls_ok;
       document.getElementById('modal-stat-p50').innerText = `${agent.p50_latency_ms}ms`;
       document.getElementById('modal-stat-price').innerText = agent.price_range;
+      const hoursEl = document.getElementById('modal-stat-hours');
+      if (hoursEl) hoursEl.innerText = agent.hours || '09:00–21:00';
+
+      const catalogBox = document.getElementById('modal-agent-catalog');
+      if (catalogBox) {
+        const items = agent.catalog || [];
+        if (items.length > 0) {
+          catalogBox.style.display = 'flex';
+          catalogBox.innerHTML = `<span style="color:var(--text-muted); font-weight:600;">上架商品（点击试查价）:</span>` +
+            items.map(c => `
+              <button type="button" class="catalog-chip" onclick="app.prefillCatalogInvoke('${this.escapeHtml(c.item)}')">
+                ${this.escapeHtml(c.item)} · ¥${c.unit_price} (${c.stock}${this.escapeHtml(c.unit || '份')})
+              </button>
+            `).join('');
+        } else {
+          catalogBox.style.display = 'none';
+          catalogBox.innerHTML = '';
+        }
+      }
 
       const select = document.getElementById('invoke-capability-select');
       select.innerHTML = agent.capabilities.map(c => `<option value="${c}">${c}</option>`).join('');
@@ -318,16 +369,31 @@ const app = {
     const input = document.getElementById('invoke-params-input');
     if (!input) return;
 
+    const firstCatalogItem = this.state.selectedAgent?.catalog?.[0]?.item || '龙井 250g';
     if (cap === 'price.quote') {
-      input.value = JSON.stringify({ item: "龙井 250g", quantity: 1 });
+      input.value = JSON.stringify({ item: firstCatalogItem, quantity: 1 });
     } else if (cap === 'stock.check') {
-      input.value = JSON.stringify({ item: "特选商品" });
+      input.value = JSON.stringify({ item: firstCatalogItem });
     } else if (cap === 'order.status') {
       input.value = JSON.stringify({ order_id: "ORD-2026-88992" });
     } else if (cap === 'appointment.book') {
       input.value = JSON.stringify({ service: "到店体验", slot: "明日 14:00–15:30", customer_name: "体验者" });
     } else {
       input.value = JSON.stringify({});
+    }
+  },
+
+  prefillCatalogInvoke(itemName) {
+    const select = document.getElementById('invoke-capability-select');
+    const input = document.getElementById('invoke-params-input');
+    if (select && Array.from(select.options).some(o => o.value === 'price.quote')) {
+      select.value = 'price.quote';
+    }
+    if (input) {
+      const cap = select ? select.value : 'price.quote';
+      input.value = cap === 'stock.check'
+        ? JSON.stringify({ item: itemName })
+        : JSON.stringify({ item: itemName, quantity: 1 });
     }
   },
 
@@ -409,17 +475,34 @@ const app = {
     const hours = document.getElementById('reg-hours').value.trim();
     const endpoint = document.getElementById('reg-endpoint').value.trim();
 
+    const rawCatalog = (document.getElementById('reg-catalog')?.value || '').trim();
+    const catalog = [];
+    if (rawCatalog) {
+      for (const line of rawCatalog.split('\n')) {
+        const clean = line.trim();
+        if (!clean) continue;
+        const parts = clean.split(/[:：]/).map(s => s.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          const price = parseInt(parts[1].replace(/[^\d]/g, ''), 10);
+          const stock = parts[2] ? parseInt(parts[2].replace(/[^\d]/g, ''), 10) : 20;
+          if (!Number.isNaN(price) && price > 0) {
+            catalog.push({ item: parts[0], unit_price: price, stock: Number.isNaN(stock) ? 20 : stock, unit: '份' });
+          }
+        }
+      }
+    }
+
     const checkedCaps = Array.from(
       document.querySelectorAll('input[name="reg-caps"]:checked')
     ).map(el => el.value);
 
     if (checkedCaps.length === 0) {
-      alert('请至少勾选一项对外开放的智能体能力');
+      this.showToast('请至少勾选一项对外开放的智能体能力', 'warn');
       return;
     }
 
     try {
-      await this.api('/api/agents', {
+      const created = await this.api('/api/agents', {
         method: 'POST',
         body: JSON.stringify({
           name,
@@ -427,6 +510,7 @@ const app = {
           capabilities: checkedCaps,
           price_range,
           hours,
+          catalog,
           endpoint: endpoint || undefined
         })
       });
@@ -435,9 +519,9 @@ const app = {
       document.getElementById('form-register-agent').reset();
       await this.fetchAgents();
       this.switchTab('market');
-      alert(`智能体 "${name}" 发布成功，已同步至 Open Agentic Web 注册表！`);
+      this.showToast(`智能体 "${name}" (${created.id}) 发布成功，初始信任分 ${created.trust_score} 分！`);
     } catch (err) {
-      alert(`发布失败: ${err.message}`);
+      this.showToast(`发布失败: ${err.message}`, 'error');
     }
   },
 
@@ -792,6 +876,35 @@ const app = {
     this.updateMetrics();
   },
 
+  _isSlotWithinHours(slot, hours) {
+    const cleanHours = (hours || '09:00–21:00').replace(/[-~]/g, '–');
+    const hourMatches = cleanHours.match(/\d{1,2}:\d{2}/g) || [];
+    if (hourMatches.length < 2) return { ok: true, msg: '营业时间内' };
+
+    const toMin = (tok) => {
+      const m = tok.match(/^(\d{1,2}):(\d{2})$/);
+      if (!m) return null;
+      const hh = parseInt(m[1], 10);
+      const mm = parseInt(m[2], 10);
+      return (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) ? (hh * 60 + mm) : null;
+    };
+    const openMin = toMin(hourMatches[0]);
+    const closeMin = toMin(hourMatches[1]);
+    if (openMin === null || closeMin === null) return { ok: true, msg: '营业时间内' };
+
+    const slotTimes = (slot || '').match(/\d{1,2}:\d{2}/g) || [];
+    for (const tok of slotTimes) {
+      const tMin = toMin(tok);
+      if (tMin !== null && (tMin < openMin || tMin > closeMin)) {
+        return { ok: false, msg: `预约时段 '${slot}' (${tok}) 超出商家营业时间 (${hours})` };
+      }
+    }
+    if (slotTimes.length === 0 && /(凌晨|半夜|深夜)/.test(slot || '')) {
+      return { ok: false, msg: `预约时段 '${slot}' 属于非营业深夜时段 (营业时间 ${hours})` };
+    }
+    return { ok: true, msg: `处于营业时间 (${hours}) 内` };
+  },
+
   async startRun() {
     if (this.state.isRunning) return;
 
@@ -945,11 +1058,29 @@ const app = {
 
       const allManifestAgents = manifestData.agents || [];
       let matched = allManifestAgents.filter(a => (a.capabilities || []).includes(neededCap));
-      if (activeScenario === 'book-appointment' && params.merchant_id) {
+      if (activeScenario === 'track-order') {
+        const orderUpper = String(params.order_id || '').toUpperCase();
+        const prefixHints = [
+          ['ORD-TEA', 'tea'],
+          ['ORD-CAFE', 'cafe'],
+          ['ORD-FLOWER', 'flower'],
+          ['ORD-BOOK', 'book'],
+          ['ORD-REPAIR', 'repair'],
+          ['ORD-2026', 'repair'],
+        ];
+        const hint = prefixHints.find(([pfx]) => orderUpper.startsWith(pfx));
+        if (hint) {
+          matched = [...matched].sort((a, b) => {
+            const aHit = (a.id || '').includes(hint[1]) ? 0 : 1;
+            const bHit = (b.id || '').includes(hint[1]) ? 0 : 1;
+            return aHit - bHit || (b.trust_score || 0) - (a.trust_score || 0);
+          });
+        }
+      } else if (activeScenario === 'book-appointment' && params.merchant_id) {
         const exact = matched.find(a => a.id === params.merchant_id);
         if (exact) matched = [exact];
       }
-      const candidates = activeScenario === 'compare-price' ? matched.slice(0, 4) : matched.slice(0, 1);
+      const candidates = activeScenario === 'compare-price' ? matched.slice(0, 4) : matched.slice(0, 3);
       this.state.discoveredCandidates = candidates;
 
       this.pushRuntimeStep({
@@ -1088,8 +1219,13 @@ const app = {
 
         await this.waitStepGate();
 
-        quotes.sort((a, b) => a.total - b.total);
-        const best = quotes[0] || null;
+        const inStockQuotes = quotes.filter(q => q.in_stock !== false);
+        const rankedPool = inStockQuotes.length ? inStockQuotes : quotes;
+        rankedPool.sort((a, b) => a.total - b.total);
+        quotes.sort((a, b) => (a.in_stock === false ? 1 : 0) - (b.in_stock === false ? 1 : 0) || a.total - b.total);
+        const best = rankedPool[0] || null;
+        const worstTotal = rankedPool.length ? Math.max(...rankedPool.map(q => q.total)) : 0;
+        const savingsCny = best && rankedPool.length >= 2 ? Math.max(0, worstTotal - best.total) : 0;
         this.pushRuntimeStep({
           step: this.state.runSteps.length + 1,
           agent_id: 'browser-runtime',
@@ -1097,9 +1233,10 @@ const app = {
           status: best ? 'success' : 'failed',
           detail: {
             message: best
-              ? `并行比价汇总完成：共 ${quotes.length} 家报价，最低总价 ¥${best.total}（${best.merchant}）`
+              ? `并行比价汇总完成：共 ${quotes.length} 家报价，最低总价 ¥${best.total}（${best.merchant}，节省 ¥${savingsCny}）`
               : '未收到有效报价',
-            lowest_total: best ? best.total : 0
+            lowest_total: best ? best.total : 0,
+            savings_cny: savingsCny
           },
           latency_ms: 4
         });
@@ -1110,26 +1247,45 @@ const app = {
           quantity: Number(params.quantity || 2),
           best_quote: best,
           all_quotes: quotes,
+          savings_cny: savingsCny,
           summary: best
             ? `比价完成！最低价为 ¥${best.total}（单价 ¥${best.unit_price}，来自 ${best.merchant}）`
             : '未能获取有效报价'
         };
       } else if (activeScenario === 'track-order') {
-        const target = approvedAgents[0];
         const orderId = params.order_id || 'ORD-2026-88992';
-        const r = target ? await invokeTarget(target, 'order.status', { order_id: orderId }) : { ok: false, error: '无可用物流智能体' };
-        this.pushRuntimeStep({
-          step: this.state.runSteps.length + 1,
-          agent_id: target ? target.id : 'coordinator',
-          action: 'query_status',
-          status: r.ok ? 'success' : 'failed',
-          detail: r.ok ? r.result : { error: r.error },
-          latency_ms: r.latency_ms || 0
-        });
+        let chosenTarget = null;
+        let trackRes = { ok: false, error: '无可用物流智能体' };
+        for (const cand of approvedAgents) {
+          const r = await invokeTarget(cand, 'order.status', { order_id: orderId });
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: cand.id,
+            action: 'query_status',
+            status: r.ok ? 'success' : 'failed',
+            detail: r.ok ? r.result : { error: r.error },
+            latency_ms: r.latency_ms || 0
+          });
+          if (r.ok && r.result) {
+            chosenTarget = cand;
+            trackRes = r;
+            break;
+          }
+        }
+        if (approvedAgents.length === 0) {
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: 'coordinator',
+            action: 'query_status',
+            status: 'failed',
+            detail: { error: '无通过信任校验的物流智能体' },
+            latency_ms: 1
+          });
+        }
 
         // Auxiliary warehouse stock check
-        const aux = allManifestAgents.find(a => (a.capabilities || []).includes('stock.check') && (!target || a.id !== target.id));
-        if (aux) {
+        const aux = allManifestAgents.find(a => (a.capabilities || []).includes('stock.check') && (!chosenTarget || a.id !== chosenTarget.id) && !this.isLowTrustAgent(a));
+        if (aux && trackRes.ok) {
           await this.waitStepGate();
           const rAux = await invokeTarget(aux, 'stock.check', { item: '订单配套礼品' });
           this.pushRuntimeStep({
@@ -1148,51 +1304,68 @@ const app = {
         finalResult = {
           scenario: 'track-order',
           order_id: orderId,
-          tracking_info: r.ok ? r.result : null,
-          summary: r.ok && r.result
-            ? `订单 ${orderId} 状态：${r.result.status_text}（当前位于：${r.result.current_location}）`
-            : (r.error || '查询失败')
+          tracking_info: trackRes.ok ? trackRes.result : null,
+          summary: trackRes.ok && trackRes.result
+            ? `订单 ${orderId} 状态：${trackRes.result.status_text}（当前位于：${trackRes.result.current_location}）`
+            : (trackRes.error || '查询失败')
         };
       } else if (activeScenario === 'book-appointment') {
-        const target = approvedAgents[0];
-        if (!target) throw new Error('无通过信任校验的预约智能体');
+        if (approvedAgents.length === 0) throw new Error('无通过信任校验的预约智能体');
 
-        this.pushRuntimeStep({
-          step: this.state.runSteps.length + 1,
-          agent_id: target.id,
-          action: 'check_slot_availability',
-          status: 'success',
-          detail: {
-            message: `预约时段 '${params.slot || '明日 15:00–16:30'}' 在营业时间 (${target.hours || '09:00–21:00'}) 内，可预约`,
-            available: true
-          },
-          latency_ms: 8
-        });
-        await this.waitStepGate();
+        const requestedSlot = params.slot || '明日 15:00–16:30';
+        let bookedRes = null;
+        let lastErr = null;
+        for (const cand of approvedAgents) {
+          const hoursCheck = this._isSlotWithinHours(requestedSlot, cand.hours || '09:00–21:00');
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: cand.id,
+            action: 'check_slot_availability',
+            status: hoursCheck.ok ? 'success' : 'failed',
+            detail: {
+              message: hoursCheck.ok
+                ? `预约时段 '${requestedSlot}' ${hoursCheck.msg}，可预约`
+                : hoursCheck.msg,
+              available: hoursCheck.ok,
+              hours: cand.hours || '09:00–21:00'
+            },
+            latency_ms: 8
+          });
+          if (!hoursCheck.ok) {
+            lastErr = hoursCheck.msg;
+            continue;
+          }
+          await this.waitStepGate();
 
-        const r = await invokeTarget(target, 'appointment.book', {
-          service: params.service || '专业到店品鉴与选购',
-          slot: params.slot || '明日 15:00–16:30',
-          customer_name: params.customer_name || '李先生',
-          contact: params.contact || '13800138000'
-        });
+          const r = await invokeTarget(cand, 'appointment.book', {
+            service: params.service || '专业到店品鉴与选购',
+            slot: requestedSlot,
+            customer_name: params.customer_name || '李先生',
+            contact: params.contact || '13800138000'
+          });
 
-        this.pushRuntimeStep({
-          step: this.state.runSteps.length + 1,
-          agent_id: target.id,
-          action: 'confirm_booking',
-          status: r.ok ? 'success' : 'failed',
-          detail: r.ok ? r.result : { error: r.error },
-          latency_ms: r.latency_ms || 0
-        });
+          this.pushRuntimeStep({
+            step: this.state.runSteps.length + 1,
+            agent_id: cand.id,
+            action: 'confirm_booking',
+            status: r.ok ? 'success' : 'failed',
+            detail: r.ok ? r.result : { error: r.error },
+            latency_ms: r.latency_ms || 0
+          });
+          if (r.ok && r.result) {
+            bookedRes = r.result;
+            break;
+          }
+          lastErr = r.error;
+        }
 
         finalResult = {
           scenario: 'book-appointment',
-          appointment: r.ok ? r.result : null,
-          confirmation_code: r.ok && r.result ? r.result.confirmation_code : null,
-          summary: r.ok && r.result
-            ? `预约成功！确认码：${r.result.confirmation_code}，服务时间：${r.result.slot}`
-            : (r.error || '预约失败')
+          appointment: bookedRes,
+          confirmation_code: bookedRes ? bookedRes.confirmation_code : null,
+          summary: bookedRes
+            ? `预约成功！确认码：${bookedRes.confirmation_code}，服务时间：${bookedRes.slot}`
+            : (lastErr || '预约失败')
         };
       }
 
@@ -1350,19 +1523,22 @@ const app = {
     const llmBanner = res.llm_response
       ? `<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:var(--radius-md); padding:0.85rem; margin-bottom:0.9rem; font-size:0.85rem;">
            <strong>💬 BYO LLM 自然语言回复：</strong>
-           <p style="margin-top:0.3rem; white-space:pre-wrap;">${res.llm_response}</p>
+           <p style="margin-top:0.3rem; white-space:pre-wrap;">${this.escapeHtml(res.llm_response)}</p>
          </div>`
       : '';
 
     if (res.scenario === 'compare-price') {
       const best = res.best_quote;
       const quotes = res.all_quotes || [];
+      const savingsBadge = res.savings_cny > 0
+        ? `<span class="badge badge-success" style="margin-top:0.35rem;">比最高报价省 ¥${res.savings_cny}</span>`
+        : '';
 
       const rows = quotes.map(q => `
         <tr class="${best && q.merchant_id === best.merchant_id ? 'best-row' : ''}">
           <td>
-            <strong>${q.merchant}</strong>
-            <br><small class="mono-meta">${q.merchant_id} | 来源: ${q.source_site || 'local'}</small>
+            <strong>${this.escapeHtml(q.merchant)}</strong>
+            <br><small class="mono-meta">${this.escapeHtml(q.merchant_id)} | 来源: ${this.escapeHtml(q.source_site || 'local')}</small>
           </td>
           <td>¥${q.unit_price}</td>
           <td>${q.quantity}</td>
@@ -1374,9 +1550,10 @@ const app = {
       container.innerHTML = `
         ${llmBanner}
         <div class="best-quote-banner">
-          <span style="font-size:0.85rem; color:#065f46; font-weight:600;">🏆 最优报价商家: ${best ? best.merchant : '无'}</span>
+          <span style="font-size:0.85rem; color:#065f46; font-weight:600;">🏆 最优报价商家: ${best ? this.escapeHtml(best.merchant) : '无'}</span>
           <div class="quote-highlight-price">¥${best ? best.total : 0}</div>
-          <p style="font-size:0.85rem; color:#047857;">商品: ${res.item} (数量: ${res.quantity}) | 单价: ¥${best ? best.unit_price : 0}</p>
+          <p style="font-size:0.85rem; color:#047857;">商品: ${this.escapeHtml(res.item)} (数量: ${res.quantity}) | 单价: ¥${best ? best.unit_price : 0}</p>
+          ${savingsBadge}
         </div>
 
         <table class="quote-table">
@@ -1979,9 +2156,9 @@ const app = {
       await this.api('/api/reset', { method: 'POST' });
       await this.fetchAgents();
       this.switchTab('market');
-      alert('演示数据库已重置为干净种子数据！');
+      this.showToast('演示数据库已重置为干净种子数据！');
     } catch (err) {
-      alert(`重置失败: ${err.message}`);
+      this.showToast(`重置失败: ${err.message}`, 'error');
     }
   }
 };

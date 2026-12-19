@@ -3,10 +3,11 @@
 import concurrent.futures
 import datetime
 import hashlib
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from app.manifest import invoke_remote_endpoint
-from app.models import Agent, Run, RunStep
+from app.models import Agent, CatalogItem, Run, RunStep
 
 
 # Curated merchant catalog prices for high realism
@@ -41,9 +42,73 @@ CATALOG_PRICES = {
 }
 
 
+def _find_catalog_entry(agent: Agent, item: str) -> Optional[CatalogItem]:
+    """Match an item name against the merchant's published catalog."""
+    clean = item.strip().lower()
+    if not clean or not getattr(agent, "catalog", None):
+        return None
+    for entry in agent.catalog:
+        e_name = entry.item.strip().lower()
+        if e_name == clean or e_name in clean or clean in e_name:
+            return entry
+    return None
+
+
+def _parse_hhmm(token: str) -> Optional[int]:
+    m = re.match(r"^(\d{1,2}):(\d{2})$", token.strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return None
+
+
+def _is_slot_within_hours(slot: str, hours: str) -> Tuple[bool, str]:
+    """Validate whether a requested appointment slot falls within merchant operating hours."""
+    clean_hours = (hours or "09:00–21:00").replace("-", "–").replace("~", "–")
+    hour_matches = re.findall(r"\d{1,2}:\d{2}", clean_hours)
+    if len(hour_matches) < 2:
+        return True, "营业时间内"
+
+    open_min = _parse_hhmm(hour_matches[0])
+    close_min = _parse_hhmm(hour_matches[1])
+    if open_min is None or close_min is None:
+        return True, "营业时间内"
+
+    slot_times = re.findall(r"\d{1,2}:\d{2}", slot or "")
+    for tok in slot_times:
+        t_min = _parse_hhmm(tok)
+        if t_min is not None and (t_min < open_min or t_min > close_min):
+            return (
+                False,
+                f"预约时段 '{slot}'（{tok}）超出商家营业时间（{hours}）",
+            )
+
+    if not slot_times and any(kw in (slot or "") for kw in ("凌晨", "半夜", "深夜")):
+        return False, f"预约时段 '{slot}' 属于非营业深夜时段（营业时间 {hours}）"
+
+    return True, f"处于营业时间（{hours}）内"
+
+
+def _evaluate_trust_gate(agent: Agent) -> Tuple[bool, str]:
+    """Check whether an agent passes trust, source verification, and circuit-breaker gates."""
+    if getattr(agent, "circuit_open", False):
+        return False, f"熔断保护开启（连续失败 {agent.recent_fail_streak} 次）"
+    if agent.trust_breakdown.verifiable < 15:
+        return False, f"来源未通过 Manifest 验真（验真分 {agent.trust_breakdown.verifiable}/30 < 15）"
+    if agent.trust_score < 50:
+        return False, f"综合信任分过低（{agent.trust_score} < 50）"
+    return True, "信任与来源验真通过"
+
+
 def _derive_price_from_item(agent: Agent, item: str) -> int:
-    """Deterministically compute price for any given item based on agent and item."""
-    # Check if item hits catalog
+    """Deterministically compute price for any given item based on merchant catalog or fallback."""
+    cat_entry = _find_catalog_entry(agent, item)
+    if cat_entry is not None:
+        return int(cat_entry.unit_price)
+
+    # Check if item hits shared catalog
     clean_item = item.strip()
     for cat_key, cat_val in CATALOG_PRICES.items():
         if cat_key in clean_item or clean_item in cat_key:
@@ -107,14 +172,28 @@ def execute_agent_capability(
             quantity = int(params.get("quantity", 1))
             if quantity <= 0:
                 quantity = 1
+            cat_entry = _find_catalog_entry(agent, item)
             unit_price = _derive_price_from_item(agent, item)
             total = unit_price * quantity
+            if cat_entry is not None:
+                stock_qty = int(cat_entry.stock)
+                catalog_matched = True
+            else:
+                h_stk = int(hashlib.md5(f"{agent.id}:{item}:stock".encode("utf-8")).hexdigest(), 16)
+                stock_qty = (h_stk % 30) + 3
+                catalog_matched = False
+            in_stock = stock_qty >= quantity
+            shipping_fee = 0 if total >= 99 else 8
             result = {
                 "item": item,
                 "unit_price": unit_price,
                 "currency": "CNY",
                 "quantity": quantity,
                 "total": total,
+                "shipping_fee": shipping_fee,
+                "in_stock": in_stock,
+                "stock_qty": stock_qty,
+                "catalog_matched": catalog_matched,
                 "valid_until": "当日24:00前有效",
                 "merchant": agent.name,
                 "merchant_id": agent.id,
@@ -123,13 +202,19 @@ def execute_agent_capability(
 
         elif capability == "stock.check":
             item = str(params.get("item", "特选商品")).strip()
-            h = int(hashlib.md5(f"{agent.id}:{item}:stock".encode("utf-8")).hexdigest(), 16)
-            stock_qty = (h % 30) + 3
+            cat_entry = _find_catalog_entry(agent, item)
+            if cat_entry is not None:
+                stock_qty = int(cat_entry.stock)
+                unit_label = cat_entry.unit
+            else:
+                h = int(hashlib.md5(f"{agent.id}:{item}:stock".encode("utf-8")).hexdigest(), 16)
+                stock_qty = (h % 30) + 3
+                unit_label = "件"
             result = {
                 "item": item,
-                "in_stock": True,
+                "in_stock": stock_qty > 0,
                 "quantity": stock_qty,
-                "unit": "件",
+                "unit": unit_label,
                 "warehouse": f"{agent.name} 专属仓储",
                 "restock_cycle": "每周二/五定期补货",
                 "merchant": agent.name,
@@ -165,6 +250,11 @@ def execute_agent_capability(
             slot = str(params.get("slot", "明日 14:00–15:30")).strip()
             customer_name = str(params.get("customer_name", "尊贵顾客")).strip()
             contact = str(params.get("contact", "13800000000")).strip()
+
+            hours_ok, hours_msg = _is_slot_within_hours(slot, agent.hours)
+            if not hours_ok:
+                elapsed_ms = max(5, int((time.perf_counter() - start_time) * 1000) + 8)
+                return (False, elapsed_ms, None, hours_msg)
 
             h = hashlib.md5(f"{agent.id}:{service}:{slot}:{customer_name}".encode("utf-8")).hexdigest()
             code = f"AB-{h[:6].upper()}"
@@ -229,28 +319,30 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         )
         step_num += 1
 
-        # Step 2: Verify trust for top merchants and skip low-trust (<50) nodes
-        candidates = agents[:4]
+        # Step 2: Verify trust, source verification & circuit-breaker gate
+        candidates = agents[:6]
         trusted_candidates: List[Agent] = []
         for ag in candidates:
             t_score = ag.trust_score
-            ver_status = "verified" if t_score >= 80 else ("warning" if t_score < 50 else "standard")
+            gate_ok, gate_reason = _evaluate_trust_gate(ag)
+            ver_status = "verified" if (gate_ok and t_score >= 80) else ("standard" if gate_ok else "warning")
             steps.append(
                 RunStep(
                     step=step_num,
                     agent_id=ag.id,
                     action="verify_trust",
-                    status="success" if t_score >= 50 else "failed",
+                    status="success" if gate_ok else "failed",
                     detail={
                         "message": (
-                            f"验证商家 '{ag.name}' ({ag.id}) 的信任分：{t_score}"
-                            if t_score >= 50
-                            else f"⚠️ 商家 '{ag.name}' ({ag.id}) 信任分过低 ({t_score} < 50)，已触发风控拦截"
+                            f"验证商家 '{ag.name}' ({ag.id}) 的信任分：{t_score}（{gate_reason}）"
+                            if gate_ok
+                            else f"⚠️ 拦截商家 '{ag.name}' ({ag.id})：{gate_reason}"
                         ),
                         "trust_score": t_score,
                         "verifiable": ag.trust_breakdown.verifiable,
                         "success_rate": ag.trust_breakdown.success_rate,
                         "latency_score": ag.trust_breakdown.latency,
+                        "circuit_open": ag.circuit_open,
                         "verdict": ver_status,
                     },
                     latency_ms=8,
@@ -258,10 +350,10 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 )
             )
             step_num += 1
-            if t_score >= 50:
+            if gate_ok and len(trusted_candidates) < 4:
                 trusted_candidates.append(ag)
 
-        # Fallback only if every candidate was below threshold
+        # Fallback only if every candidate was blocked
         invoke_targets = trusted_candidates if trusted_candidates else candidates[:3]
 
         # Step 3: Invoke price.quote across selected merchants IN PARALLEL
@@ -302,18 +394,28 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             if ok and res:
                 quotes.append(res)
 
-        # Step Final: Compare and aggregate
-        quotes.sort(key=lambda q: q["total"])
-        best = quotes[0] if quotes else None
+        # Step Final: Compare and aggregate (prefer in-stock quotes)
+        in_stock_quotes = [q for q in quotes if q.get("in_stock", True)]
+        ranked_pool = in_stock_quotes if in_stock_quotes else quotes
+        ranked_pool.sort(key=lambda q: q["total"])
+        quotes.sort(key=lambda q: (not q.get("in_stock", True), q["total"]))
+        best = ranked_pool[0] if ranked_pool else None
+        worst_total = max((q["total"] for q in ranked_pool), default=0)
+        savings_cny = max(0, worst_total - best["total"]) if best and len(ranked_pool) >= 2 else 0
         steps.append(
             RunStep(
                 step=step_num,
                 agent_id="coordinator",
                 action="aggregate_quotes",
-                status="success",
+                status="success" if best else "failed",
                 detail={
-                    "message": f"完成比价汇总：已对比 {len(quotes)} 家报价，最低报价由 '{best['merchant'] if best else '无'}' 提供",
+                    "message": (
+                        f"完成比价汇总：已对比 {len(quotes)} 家报价，最低报价由 '{best['merchant']}' 提供（节省 ¥{savings_cny}）"
+                        if best
+                        else "未获取到有效报价"
+                    ),
                     "lowest_total": best["total"] if best else 0,
+                    "savings_cny": savings_cny,
                 },
                 latency_ms=5,
                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -326,6 +428,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             "quantity": quantity,
             "best_quote": best,
             "all_quotes": quotes,
+            "savings_cny": savings_cny,
             "summary": f"比价完成！最低价为 ¥{best['total']}（单价 ¥{best['unit_price']}，来自 {best['merchant']}）"
             if best
             else "未能获取有效报价",
@@ -334,19 +437,30 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
     elif scenario == "track-order":
         order_id = str(input_data.get("order_id", "ORD-2026-88992")).strip()
 
-        # Step 1: Discover handling agent
+        # Step 1: Discover and route by order prefix when possible
         agents = registry.list_agents(capability="order.status")
-        target_agent = agents[0] if agents else None
+        prefix_hints = {
+            "ORD-TEA": "tea",
+            "ORD-CAFE": "cafe",
+            "ORD-FLOWER": "flower",
+            "ORD-BOOK": "book",
+            "ORD-REPAIR": "repair",
+            "ORD-2026": "repair",
+        }
+        hint_kw = next((kw for pfx, kw in prefix_hints.items() if order_id.upper().startswith(pfx)), None)
+        if hint_kw:
+            agents = sorted(agents, key=lambda a: (0 if hint_kw in a.id else 1, -a.trust_score))
 
         steps.append(
             RunStep(
                 step=step_num,
                 agent_id="coordinator",
                 action="discover_logistics_agent",
-                status="success",
+                status="success" if agents else "failed",
                 detail={
-                    "message": f"检索具备 'order.status' 追踪能力的智能体，匹配服务商 '{target_agent.name if target_agent else '无'}'",
+                    "message": f"检索具备 'order.status' 追踪能力的智能体，共匹配 {len(agents)} 个候选节点",
                     "order_id": order_id,
+                    "candidates": [a.id for a in agents],
                 },
                 latency_ms=10,
                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -354,45 +468,64 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         )
         step_num += 1
 
-        if target_agent:
-            # Step 2: Verify trust
+        # Step 2 & 3: Trust gate + failover invocation across trusted candidates
+        res = None
+        chosen_agent: Optional[Agent] = None
+        trusted_order_agents: List[Agent] = []
+        for ag in agents:
+            gate_ok, gate_reason = _evaluate_trust_gate(ag)
             steps.append(
                 RunStep(
                     step=step_num,
-                    agent_id=target_agent.id,
+                    agent_id=ag.id,
                     action="verify_trust",
-                    status="success",
+                    status="success" if gate_ok else "failed",
                     detail={
-                        "message": f"校验服务商 '{target_agent.name}' 签名与信任分",
-                        "trust_score": target_agent.trust_score,
+                        "message": (
+                            f"校验服务商 '{ag.name}' 签名与信任分：{ag.trust_score}（{gate_reason}）"
+                            if gate_ok
+                            else f"⚠️ 拦截物流节点 '{ag.name}'：{gate_reason}"
+                        ),
+                        "trust_score": ag.trust_score,
+                        "circuit_open": ag.circuit_open,
                     },
                     latency_ms=6,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
             )
             step_num += 1
+            if gate_ok:
+                trusted_order_agents.append(ag)
 
-            # Step 3: Invoke status
-            ok, lat, res, err = execute_agent_capability(
-                target_agent, "order.status", {"order_id": order_id}
+        for ag in trusted_order_agents:
+            ok, lat, cand_res, err = execute_agent_capability(
+                ag, "order.status", {"order_id": order_id}
             )
-            registry.record_invocation(target_agent.id, ok, lat)
-
+            registry.record_invocation(ag.id, ok, lat)
             steps.append(
                 RunStep(
                     step=step_num,
-                    agent_id=target_agent.id,
+                    agent_id=ag.id,
                     action="query_status",
                     status="success" if ok else "failed",
-                    detail=res if ok else {"error": err},
+                    detail=cand_res if ok else {"error": err},
                     latency_ms=lat,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
             )
             step_num += 1
+            if ok and cand_res:
+                res = cand_res
+                chosen_agent = ag
+                break
 
-            # Step 4: Cross-check stock/dispatch verification with auxiliary merchant
-            aux_agents = [a for a in registry.list_agents(capability="stock.check") if a.id != target_agent.id]
+        if res and chosen_agent:
+            # Step 4: Cross-check stock/dispatch verification with trusted auxiliary merchant
+            aux_agents = [
+                a
+                for a in registry.list_agents(capability="stock.check")
+                if a.id != chosen_agent.id and _evaluate_trust_gate(a)[0]
+            ]
             if aux_agents:
                 aux = aux_agents[0]
                 ok_s, lat_s, res_s, _ = execute_agent_capability(aux, "stock.check", {"item": "订单配套礼品"})
@@ -402,10 +535,10 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                         step=step_num,
                         agent_id=aux.id,
                         action="cross_check_warehouse",
-                        status="success",
+                        status="success" if ok_s else "failed",
                         detail={
                             "message": f"跨商家前置仓 '{aux.name}' 校验附赠礼品出库状态",
-                            "warehouse_status": "已备妥同步派送",
+                            "warehouse_status": "已备妥同步派送" if ok_s else "前置仓校验异常",
                         },
                         latency_ms=lat_s,
                         timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -417,19 +550,19 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 "scenario": "track-order",
                 "order_id": order_id,
                 "tracking_info": res,
-                "summary": f"订单 {order_id} 状态：{res['status_text']}（当前位于：{res['current_location']}）"
-                if res
-                else "查询失败",
+                "summary": f"订单 {order_id} 状态：{res['status_text']}（当前位于：{res['current_location']}）",
             }
         else:
-            final_result = {"scenario": "track-order", "error": "未找到支持订单追踪的智能体"}
+            final_result = {"scenario": "track-order", "error": "未找到可通过信任校验并响应的物流追踪智能体"}
 
     elif scenario == "book-appointment":
         merchant_id = input_data.get("merchant_id")
-        target_agent = registry.get_agent(merchant_id) if merchant_id else None
-        if not target_agent:
-            agents = registry.list_agents(capability="appointment.book")
-            target_agent = agents[0] if agents else None
+        pinned_agent = registry.get_agent(merchant_id) if merchant_id else None
+        candidates = (
+            [pinned_agent]
+            if pinned_agent
+            else registry.list_agents(capability="appointment.book")
+        )
 
         service = str(input_data.get("service", "专业到店品鉴与选购")).strip()
         slot = str(input_data.get("slot", "明日 15:00–16:30")).strip()
@@ -442,10 +575,14 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 step=step_num,
                 agent_id="coordinator",
                 action="match_appointment_merchant",
-                status="success",
+                status="success" if candidates else "failed",
                 detail={
-                    "message": f"为服务 '{service}' 匹配商家智能体 '{target_agent.name if target_agent else '无'}'",
-                    "hours": target_agent.hours if target_agent else "",
+                    "message": (
+                        f"为服务 '{service}' 匹配商家智能体，候选 {len(candidates)} 个"
+                        if candidates
+                        else "未找到支持预约的商家智能体"
+                    ),
+                    "candidates": [c.id for c in candidates],
                 },
                 latency_ms=8,
                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -453,44 +590,64 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         )
         step_num += 1
 
-        if target_agent:
-            # Step 2: Verify Trust
+        booked_res = None
+        last_err = None
+        for cand in candidates:
+            # Step 2: Verify Trust Gate
+            gate_ok, gate_reason = _evaluate_trust_gate(cand)
             steps.append(
                 RunStep(
                     step=step_num,
-                    agent_id=target_agent.id,
+                    agent_id=cand.id,
                     action="verify_trust",
-                    status="success",
+                    status="success" if gate_ok else "failed",
                     detail={
-                        "message": f"验证商家 '{target_agent.name}' 信任凭据与服务时间段匹配度",
-                        "trust_score": target_agent.trust_score,
+                        "message": (
+                            f"验证商家 '{cand.name}' 信任凭据：{cand.trust_score}（{gate_reason}）"
+                            if gate_ok
+                            else f"⚠️ 拦截预约节点 '{cand.name}'：{gate_reason}"
+                        ),
+                        "trust_score": cand.trust_score,
+                        "circuit_open": cand.circuit_open,
                     },
                     latency_ms=7,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
             )
             step_num += 1
+            if not gate_ok:
+                last_err = gate_reason
+                continue
 
-            # Step 3: Check Slot Availability
+            # Step 3: Real Operating-Hours Slot Validation
+            hours_ok, hours_msg = _is_slot_within_hours(slot, cand.hours)
             steps.append(
                 RunStep(
                     step=step_num,
-                    agent_id=target_agent.id,
+                    agent_id=cand.id,
                     action="check_slot_availability",
-                    status="success",
+                    status="success" if hours_ok else "failed",
                     detail={
-                        "message": f"预约时间段 '{slot}' 处于营业时间（{target_agent.hours}）内，名额尚充裕",
-                        "available": True,
+                        "message": (
+                            f"预约时间段 '{slot}' {hours_msg}，名额尚充裕"
+                            if hours_ok
+                            else hours_msg
+                        ),
+                        "available": hours_ok,
+                        "hours": cand.hours,
                     },
-                    latency_ms=15,
+                    latency_ms=12,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
             )
             step_num += 1
+            if not hours_ok:
+                last_err = hours_msg
+                continue
 
             # Step 4: Execute booking
             ok, lat, res, err = execute_agent_capability(
-                target_agent,
+                cand,
                 "appointment.book",
                 {
                     "service": service,
@@ -499,12 +656,12 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     "contact": contact,
                 },
             )
-            registry.record_invocation(target_agent.id, ok, lat)
+            registry.record_invocation(cand.id, ok, lat)
 
             steps.append(
                 RunStep(
                     step=step_num,
-                    agent_id=target_agent.id,
+                    agent_id=cand.id,
                     action="confirm_booking",
                     status="success" if ok else "failed",
                     detail=res if ok else {"error": err},
@@ -513,17 +670,23 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 )
             )
             step_num += 1
+            if ok and res:
+                booked_res = res
+                break
+            last_err = err
 
+        if booked_res:
             final_result = {
                 "scenario": "book-appointment",
-                "appointment": res,
-                "confirmation_code": res["confirmation_code"] if res else None,
-                "summary": f"预约成功！确认码：{res['confirmation_code']}，服务时间：{slot}"
-                if res
-                else "预约失败",
+                "appointment": booked_res,
+                "confirmation_code": booked_res["confirmation_code"],
+                "summary": f"预约成功！确认码：{booked_res['confirmation_code']}，服务时间：{slot}",
             }
         else:
-            final_result = {"scenario": "book-appointment", "error": "未找到支持预约的商家智能体"}
+            final_result = {
+                "scenario": "book-appointment",
+                "error": last_err or "未找到符合时段与信任要求的商家智能体",
+            }
 
     else:
         steps.append(
