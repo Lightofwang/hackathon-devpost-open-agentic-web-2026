@@ -165,7 +165,60 @@ class TestTrustScore(unittest.TestCase):
             reg.record_invocation("shop-tea-001", ok=True, latency_ms=140)
             recovered = reg.get_agent("shop-tea-001")
             self.assertFalse(recovered.circuit_open)
+            self.assertEqual(recovered.circuit_state, "closed")
             self.assertEqual(recovered.recent_fail_streak, 0)
+
+    def test_circuit_breaker_half_open_cooldown_and_reopen(self):
+        """After cooldown elapses, open circuit transitions to half_open; probe failure reopens it."""
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, "half_open.db"),
+                circuit_cooldown_sec=0.08,
+            )
+            for _ in range(3):
+                reg.record_invocation("shop-tea-001", ok=False, latency_ms=320)
+
+            opened = reg.get_agent("shop-tea-001")
+            self.assertEqual(opened.circuit_state, "open")
+            self.assertTrue(opened.circuit_open)
+            self.assertIsNotNone(opened.last_failure_at)
+
+            _time.sleep(0.12)
+            half = reg.get_agent("shop-tea-001")
+            self.assertEqual(half.circuit_state, "half_open")
+            self.assertFalse(half.circuit_open)
+
+            # Failed canary probe re-opens circuit and refreshes last_failure_at
+            reg.record_invocation("shop-tea-001", ok=False, latency_ms=410)
+            reopened = reg.get_agent("shop-tea-001")
+            self.assertEqual(reopened.circuit_state, "open")
+            self.assertTrue(reopened.circuit_open)
+            self.assertEqual(reopened.recent_fail_streak, 4)
+
+            _time.sleep(0.12)
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "half_open")
+            reg.record_invocation("shop-tea-001", ok=True, latency_ms=130)
+            closed = reg.get_agent("shop-tea-001")
+            self.assertEqual(closed.circuit_state, "closed")
+            self.assertEqual(closed.recent_fail_streak, 0)
+            self.assertIsNone(closed.last_failure_at)
+
+    def test_update_verification_recomputes_trust(self):
+        """Updating verification score persists verify_reason and recomputes trust_score."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "verify.db"))
+            before = reg.get_agent("shop-tea-001")
+            updated = reg.update_verification(
+                "shop-tea-001",
+                verifiable=8,
+                verify_reason="unverified_external_domain",
+            )
+            self.assertEqual(updated.trust_breakdown.verifiable, 8)
+            self.assertEqual(updated.verify_reason, "unverified_external_domain")
+            self.assertIsNotNone(updated.verified_at)
+            self.assertEqual(updated.trust_score, before.trust_score - (before.trust_breakdown.verifiable - 8))
 
 
 if __name__ == "__main__":

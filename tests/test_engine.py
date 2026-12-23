@@ -184,6 +184,114 @@ class TestRuleEngine(unittest.TestCase):
             self.assertNotIn("shop-cafe-005", queried)
             self.assertGreaterEqual(len(queried), 1)
 
+    def test_compare_price_ranks_by_landed_cost_with_shipping(self):
+        """A ¥99 free-shipping quote must beat a ¥96 + ¥8 shipping quote (¥104 landed)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "landed.db"))
+            # Replace agents with two controlled sellers via fresh DB rows
+            import sqlite3
+            with sqlite3.connect(reg.db_path) as conn:
+                conn.execute("DELETE FROM agents")
+                conn.commit()
+
+            cheaper_sub = reg.create_agent(
+                AgentCreate(
+                    name="低标价运费店",
+                    description="subtotal lower, shipping extra",
+                    capabilities=["price.quote"],
+                    catalog=[CatalogItem(item="手工瓷杯", unit_price=96, stock=10, unit="只")],
+                ),
+                base_url="http://localhost:8000",
+            )
+            free_ship = reg.create_agent(
+                AgentCreate(
+                    name="包邮优选店",
+                    description="subtotal slightly higher, free shipping >= 99",
+                    capabilities=["price.quote"],
+                    catalog=[CatalogItem(item="手工瓷杯", unit_price=99, stock=10, unit="只")],
+                ),
+                base_url="http://localhost:8000",
+            )
+            self.assertIsNotNone(cheaper_sub)
+            self.assertIsNotNone(free_ship)
+
+            run = run_orchestration(
+                reg, "compare-price", {"item": "手工瓷杯", "quantity": 1}
+            )
+            self.assertEqual(run.status, "completed")
+            best = run.result["best_quote"]
+            self.assertEqual(best["merchant_id"], free_ship.id)
+            self.assertEqual(best["total"], 99)
+            self.assertEqual(best["shipping_fee"], 0)
+            self.assertEqual(best["landed_total"], 99)
+            self.assertEqual(run.result["savings_cny"], 5)
+            self.assertEqual(run.result["shipping_saved_cny"], 8)
+
+    def test_compare_price_deprioritizes_out_of_stock_and_clamps_quantity(self):
+        """Out-of-stock low quote must be ranked behind in-stock quote; invalid qty clamps to 1."""
+        ok_bad_qty, _, res_qty, _ = execute_agent_capability(
+            self.mock_tea_agent, "price.quote", {"item": "龙井 250g", "quantity": "invalid"}
+        )
+        self.assertTrue(ok_bad_qty)
+        self.assertEqual(res_qty["quantity"], 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "stock.db"))
+            import sqlite3
+            with sqlite3.connect(reg.db_path) as conn:
+                conn.execute("DELETE FROM agents")
+                conn.commit()
+
+            low_stock = reg.create_agent(
+                AgentCreate(
+                    name="库存不足低价店",
+                    description="cheap but only 1 left",
+                    capabilities=["price.quote"],
+                    catalog=[CatalogItem(item="限量茶饼", unit_price=80, stock=1, unit="饼")],
+                ),
+                base_url="http://localhost:8000",
+            )
+            in_stock = reg.create_agent(
+                AgentCreate(
+                    name="现货充足店",
+                    description="plenty of stock",
+                    capabilities=["price.quote"],
+                    catalog=[CatalogItem(item="限量茶饼", unit_price=110, stock=20, unit="饼")],
+                ),
+                base_url="http://localhost:8000",
+            )
+
+            run = run_orchestration(
+                reg, "compare-price", {"item": "限量茶饼", "quantity": 3}
+            )
+            self.assertEqual(run.status, "completed")
+            self.assertEqual(run.result["best_quote"]["merchant_id"], in_stock.id)
+            self.assertEqual(run.result["out_of_stock_filtered"], 1)
+            self.assertNotEqual(run.result["best_quote"]["merchant_id"], low_stock.id)
+
+    def test_compare_price_half_open_recovery_probe(self):
+        """Cooled-down open circuit agent gets probed in half_open state and recovers to closed."""
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, "probe.db"),
+                circuit_cooldown_sec=0.05,
+            )
+            for _ in range(3):
+                reg.record_invocation("shop-tea-001", ok=False, latency_ms=250)
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "open")
+
+            _time.sleep(0.08)
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "half_open")
+
+            run = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 2})
+            self.assertEqual(run.status, "completed")
+            self.assertIn("shop-tea-001", run.result["half_open_probes"])
+            self.assertIn("shop-tea-001", run.result["recovered_agents"])
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "closed")
+            self.assertEqual(reg.get_agent("shop-tea-001").recent_fail_streak, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

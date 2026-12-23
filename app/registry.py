@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import re
+import secrets
 import sqlite3
 import statistics
 import time
@@ -59,10 +60,31 @@ def calculate_trust_score(
 
 
 class AgentRegistry:
-    def __init__(self, db_path: str = DEFAULT_DB_PATH):
+    def __init__(self, db_path: str = DEFAULT_DB_PATH, circuit_cooldown_sec: float = 60.0):
         self.db_path = db_path
+        self.circuit_cooldown_sec = float(circuit_cooldown_sec)
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self.init_db()
+
+    def _compute_circuit_state(
+        self, recent_fail_streak: int, last_failure_at: Optional[str]
+    ) -> str:
+        """Compute tri-state circuit breaker status: closed, open, or half_open."""
+        if recent_fail_streak < 3:
+            return "closed"
+        if not last_failure_at:
+            return "open"
+        try:
+            raw_ts = last_failure_at.replace("Z", "+00:00")
+            fail_dt = datetime.datetime.fromisoformat(raw_ts)
+            if fail_dt.tzinfo is None:
+                fail_dt = fail_dt.replace(tzinfo=datetime.timezone.utc)
+            elapsed = (datetime.datetime.now(datetime.timezone.utc) - fail_dt).total_seconds()
+            if elapsed >= self.circuit_cooldown_sec:
+                return "half_open"
+        except ValueError:
+            return "open"
+        return "open"
 
     @contextlib.contextmanager
     def _conn(self):
@@ -94,7 +116,10 @@ class AgentRegistry:
                     p50_latency_ms INTEGER NOT NULL,
                     latencies TEXT NOT NULL,
                     catalog TEXT NOT NULL DEFAULT '[]',
-                    recent_fail_streak INTEGER NOT NULL DEFAULT 0
+                    recent_fail_streak INTEGER NOT NULL DEFAULT 0,
+                    last_failure_at TEXT,
+                    verify_reason TEXT NOT NULL DEFAULT 'verified_local_manifest',
+                    verified_at TEXT
                 )
                 """
             )
@@ -108,6 +133,14 @@ class AgentRegistry:
                 conn.execute(
                     "ALTER TABLE agents ADD COLUMN recent_fail_streak INTEGER NOT NULL DEFAULT 0"
                 )
+            if "last_failure_at" not in existing_cols:
+                conn.execute("ALTER TABLE agents ADD COLUMN last_failure_at TEXT")
+            if "verify_reason" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE agents ADD COLUMN verify_reason TEXT NOT NULL DEFAULT 'verified_local_manifest'"
+                )
+            if "verified_at" not in existing_cols:
+                conn.execute("ALTER TABLE agents ADD COLUMN verified_at TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -167,6 +200,7 @@ class AgentRegistry:
         conn.commit()
 
     def _seed_initial_data(self, conn: sqlite3.Connection):
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         for s in SEED_AGENTS:
             score, breakdown = calculate_trust_score(
                 verifiable=s.get("verifiable_score", 30),
@@ -180,8 +214,9 @@ class AgentRegistry:
                     id, name, description, capabilities, endpoint,
                     price_range, hours, trust_score, verifiable_score,
                     success_rate_score, latency_score, calls_total,
-                    calls_ok, p50_latency_ms, latencies, catalog, recent_fail_streak
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    calls_ok, p50_latency_ms, latencies, catalog, recent_fail_streak,
+                    last_failure_at, verify_reason, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     s["id"],
@@ -201,6 +236,9 @@ class AgentRegistry:
                     json.dumps(s.get("latencies", [s["p50_latency_ms"]])),
                     json.dumps(s.get("catalog", []), ensure_ascii=False),
                     0,
+                    None,
+                    "verified_local_manifest",
+                    now_iso,
                 ),
             )
         conn.commit()
@@ -219,7 +257,16 @@ class AgentRegistry:
             c if isinstance(c, CatalogItem) else CatalogItem(**c)
             for c in raw_catalog
         ]
-        streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row.keys() else 0
+        keys = set(row.keys())
+        streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in keys else 0
+        last_failure_at = row["last_failure_at"] if "last_failure_at" in keys else None
+        circuit_state = self._compute_circuit_state(streak, last_failure_at)
+        verify_reason = (
+            row["verify_reason"]
+            if "verify_reason" in keys and row["verify_reason"]
+            else ("verified_local_manifest" if row["endpoint"].startswith("/") else "legacy_unknown")
+        )
+        verified_at = row["verified_at"] if "verified_at" in keys else None
         return Agent(
             id=row["id"],
             name=row["name"],
@@ -240,7 +287,11 @@ class AgentRegistry:
             p50_latency_ms=row["p50_latency_ms"],
             latencies=json.loads(row["latencies"]),
             recent_fail_streak=streak,
-            circuit_open=streak >= 3,
+            circuit_open=(circuit_state == "open"),
+            last_failure_at=last_failure_at,
+            circuit_state=circuit_state,
+            verify_reason=verify_reason,
+            verified_at=verified_at,
         )
 
     def list_agents(
@@ -294,12 +345,15 @@ class AgentRegistry:
         if not slug:
             slug = "agent"
         new_id = f"shop-{slug[:16]}-{int(time.time() * 1000) % 10000:04d}"
+        if self.get_agent(new_id) is not None:
+            new_id = f"shop-{slug[:12]}-{secrets.token_hex(2)}"
 
         endpoint = payload.endpoint or f"/api/agents/{new_id}/invoke"
         price_range = payload.price_range or "¥50–¥500"
         hours = payload.hours or "09:00–21:00"
 
-        verifiable, _reason = evaluate_source_verifiability(endpoint, base_url=base_url)
+        verifiable, verify_reason = evaluate_source_verifiability(endpoint, base_url=base_url)
+        verified_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         calls_total = 0
         calls_ok = 0
         p50 = 150
@@ -321,8 +375,9 @@ class AgentRegistry:
                     id, name, description, capabilities, endpoint,
                     price_range, hours, trust_score, verifiable_score,
                     success_rate_score, latency_score, calls_total,
-                    calls_ok, p50_latency_ms, latencies, catalog, recent_fail_streak
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    calls_ok, p50_latency_ms, latencies, catalog, recent_fail_streak,
+                    last_failure_at, verify_reason, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
@@ -342,11 +397,59 @@ class AgentRegistry:
                     json.dumps([p50]),
                     catalog_json,
                     0,
+                    None,
+                    verify_reason,
+                    verified_at,
                 ),
             )
             conn.commit()
 
         return self.get_agent(new_id)
+
+    def update_verification(
+        self,
+        agent_id: str,
+        verifiable: int,
+        verify_reason: str,
+        verified_at: Optional[str] = None,
+    ) -> Optional[Agent]:
+        """Persist a fresh manifest/source verification result and recompute trust score."""
+        ts = verified_at or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            if not row:
+                return None
+            streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row.keys() else 0
+            score, breakdown = calculate_trust_score(
+                verifiable=verifiable,
+                calls_ok=row["calls_ok"],
+                calls_total=row["calls_total"],
+                p50_latency_ms=row["p50_latency_ms"],
+                recent_fail_streak=streak,
+            )
+            conn.execute(
+                """
+                UPDATE agents SET
+                    trust_score = ?,
+                    verifiable_score = ?,
+                    success_rate_score = ?,
+                    latency_score = ?,
+                    verify_reason = ?,
+                    verified_at = ?
+                WHERE id = ?
+                """,
+                (
+                    score,
+                    breakdown.verifiable,
+                    breakdown.success_rate,
+                    breakdown.latency,
+                    verify_reason,
+                    ts,
+                    agent_id,
+                ),
+            )
+            conn.commit()
+        return self.get_agent(agent_id)
 
     def record_invocation(self, agent_id: str, ok: bool, latency_ms: int) -> Optional[Agent]:
         with self._conn() as conn:
@@ -366,6 +469,8 @@ class AgentRegistry:
             verifiable = row["verifiable_score"]
             prev_streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row.keys() else 0
             recent_fail_streak = 0 if ok else (prev_streak + 1)
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            last_failure_at = None if ok else now_iso
 
             score, breakdown = calculate_trust_score(
                 verifiable=verifiable,
@@ -386,7 +491,8 @@ class AgentRegistry:
                     success_rate_score = ?,
                     latency_score = ?,
                     latencies = ?,
-                    recent_fail_streak = ?
+                    recent_fail_streak = ?,
+                    last_failure_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -399,6 +505,7 @@ class AgentRegistry:
                     breakdown.latency,
                     json.dumps(latencies),
                     recent_fail_streak,
+                    last_failure_at,
                     agent_id,
                 ),
             )
@@ -412,7 +519,7 @@ class AgentRegistry:
                     1 if ok else 0,
                     int(latency_ms),
                     score,
-                    datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    now_iso,
                 ),
             )
             conn.commit()

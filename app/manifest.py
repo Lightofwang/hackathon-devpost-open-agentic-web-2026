@@ -60,6 +60,9 @@ def generate_agent_network_manifest(
                     "success_rate_score": a.trust_breakdown.success_rate,
                     "latency_score": a.trust_breakdown.latency,
                     "circuit_open": a.circuit_open,
+                    "circuit_state": a.circuit_state,
+                    "verify_reason": a.verify_reason,
+                    "verified_at": a.verified_at,
                 },
             }
         )

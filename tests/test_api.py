@@ -273,6 +273,84 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertEqual(inv["result"]["total"], 310)
         self.assertEqual(inv["result"]["stock_qty"], 9)
 
+    def test_verify_agent_endpoint_live_manifest_and_tamper(self):
+        """POST /api/agents/{id}/verify re-checks live manifests and detects tampering."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.manifest import compute_manifest_signature
+
+        state = {"tamper": False, "endpoint": ""}
+
+        class ManifestHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/.well-known/agent-network.json":
+                    entries = [
+                        {
+                            "id": "ext-verify-01",
+                            "capabilities": ["price.quote"],
+                            "endpoint": state["endpoint"],
+                        }
+                    ]
+                    sig = compute_manifest_signature("verify-net", "0.1", entries)
+                    if state["tamper"]:
+                        sig = "sha256:" + ("0" * 64)
+                    body = json.dumps(
+                        {"network": "verify-net", "version": "0.1", "signature": sig, "agents": entries}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ManifestHandler)
+        port = server.server_address[1]
+        state["endpoint"] = f"http://127.0.0.1:{port}/invoke"
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            res_create = self.client.post(
+                "/api/agents",
+                json={
+                    "name": "外站可验真测试店",
+                    "description": "Manifest verify test",
+                    "capabilities": ["price.quote"],
+                    "endpoint": state["endpoint"],
+                },
+            )
+            self.assertEqual(res_create.status_code, 201)
+            created = res_create.json()
+            self.assertEqual(created["verify_reason"], "verified_external_manifest")
+            self.assertEqual(created["trust_breakdown"]["verifiable"], 26)
+            self.assertEqual(created["circuit_state"], "closed")
+
+            # Tamper signature and re-verify
+            state["tamper"] = True
+            res_ver = self.client.post(f"/api/agents/{created['id']}/verify")
+            self.assertEqual(res_ver.status_code, 200)
+            vdata = res_ver.json()
+            self.assertEqual(vdata["verifiable_before"], 26)
+            self.assertEqual(vdata["verifiable_after"], 18)
+            self.assertEqual(vdata["verify_reason"], "external_signature_unverified")
+            self.assertLess(vdata["trust_score_after"], vdata["trust_score_before"])
+
+            # Local agent re-verify and 404 check
+            res_local = self.client.post("/api/agents/shop-tea-001/verify")
+            self.assertEqual(res_local.status_code, 200)
+            self.assertEqual(res_local.json()["verifiable_after"], 30)
+            self.assertEqual(res_local.json()["verify_reason"], "verified_local_manifest")
+            self.assertEqual(self.client.post("/api/agents/nope-999/verify").status_code, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_frontend_ui_completeness_and_zero_cdn(self):
         """Root HTML must include all required UI elements and zero external CDN links."""
         res = self.client.get("/")

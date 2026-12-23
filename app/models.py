@@ -34,6 +34,10 @@ class Agent(BaseModel):
     latencies: List[int] = Field(default_factory=list)
     recent_fail_streak: int = 0
     circuit_open: bool = False
+    last_failure_at: Optional[str] = None
+    circuit_state: str = "closed"  # "closed", "open", "half_open"
+    verify_reason: str = "verified_local_manifest"
+    verified_at: Optional[str] = None
 
 
 class AgentCreate(BaseModel):

@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.engine import execute_agent_capability, run_orchestration
 from app.manifest import (
+    evaluate_source_verifiability,
     fetch_and_discover,
     generate_agent_network_manifest,
     invoke_remote_endpoint,
@@ -121,6 +122,10 @@ def _serialize_agent(agent: Agent, history: Optional[list] = None) -> Dict[str, 
         "p50_latency_ms": agent.p50_latency_ms,
         "recent_fail_streak": agent.recent_fail_streak,
         "circuit_open": agent.circuit_open,
+        "circuit_state": agent.circuit_state,
+        "last_failure_at": agent.last_failure_at,
+        "verify_reason": agent.verify_reason,
+        "verified_at": agent.verified_at,
     }
     if history is not None:
         data["history"] = history
@@ -153,6 +158,55 @@ def get_agent_detail(agent_id: str):
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     history = registry.get_agent_history(agent_id, limit=20)
     return _serialize_agent(agent, history=history)
+
+
+@app.post("/api/agents/{agent_id}/verify")
+def verify_agent_source(agent_id: str, request: Request):
+    """Re-verify an agent's live endpoint/manifest signature and persist updated trust score."""
+    agent = registry.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+
+    base_url = str(request.base_url).rstrip("/")
+    verifiable_before = agent.trust_breakdown.verifiable
+    trust_before = agent.trust_score
+
+    parsed = urllib.parse.urlparse((agent.endpoint or "").strip())
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if (
+        len(path_parts) >= 2
+        and path_parts[0] == "partner"
+        and (path_parts[1] in DEMO_PARTNERS or path_parts[1].startswith("demo-"))
+    ):
+        token = path_parts[1]
+        agents_map = _get_partner_agents(token)
+        matched = any(
+            agent.endpoint.endswith(a.endpoint) for a in agents_map.values()
+        )
+        if matched:
+            verifiable, reason = (
+                30 if parsed.scheme == "https" else 26,
+                "verified_external_manifest",
+            )
+        else:
+            verifiable, reason = 14, "domain_manifest_mismatch"
+    else:
+        verifiable, reason = evaluate_source_verifiability(agent.endpoint, base_url=base_url)
+
+    updated = registry.update_verification(
+        agent_id=agent_id, verifiable=verifiable, verify_reason=reason
+    )
+    return {
+        "ok": True,
+        "agent_id": agent_id,
+        "verifiable_before": verifiable_before,
+        "verifiable_after": updated.trust_breakdown.verifiable,
+        "verify_reason": updated.verify_reason,
+        "verified_at": updated.verified_at,
+        "trust_score_before": trust_before,
+        "trust_score_after": updated.trust_score,
+        "agent": _serialize_agent(updated),
+    }
 
 
 @app.get("/api/trust-history")
