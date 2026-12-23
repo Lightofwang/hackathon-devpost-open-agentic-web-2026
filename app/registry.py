@@ -69,11 +69,17 @@ class AgentRegistry:
     def _compute_circuit_state(
         self, recent_fail_streak: int, last_failure_at: Optional[str]
     ) -> str:
-        """Compute tri-state circuit breaker status: closed, open, or half_open."""
-        if recent_fail_streak < 3:
+        """Compute tri-state circuit breaker status: closed, open, or half_open.
+
+        - streak < 2: closed
+        - streak == 2: closed (recency-penalized) during cooldown, then half_open canary probe so
+          transient 2-failure blips cannot permanently starve a verified node behind healthy peers.
+        - streak >= 3: open (isolated) during cooldown, then half_open canary probe.
+        """
+        if recent_fail_streak < 2:
             return "closed"
         if not last_failure_at:
-            return "open"
+            return "open" if recent_fail_streak >= 3 else "closed"
         try:
             raw_ts = last_failure_at.replace("Z", "+00:00")
             fail_dt = datetime.datetime.fromisoformat(raw_ts)
@@ -83,8 +89,8 @@ class AgentRegistry:
             if elapsed >= self.circuit_cooldown_sec:
                 return "half_open"
         except ValueError:
-            return "open"
-        return "open"
+            return "open" if recent_fail_streak >= 3 else "closed"
+        return "open" if recent_fail_streak >= 3 else "closed"
 
     @contextlib.contextmanager
     def _conn(self):

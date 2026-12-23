@@ -345,8 +345,8 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         ordered_candidates = sorted(
             agents,
             key=lambda a: (
-                0 if getattr(a, "circuit_state", "closed") == "closed" else (1 if getattr(a, "circuit_state", "closed") == "half_open" else 2),
                 0 if a.trust_breakdown.verifiable >= 15 else 1,
+                0 if getattr(a, "circuit_state", "closed") == "closed" else (1 if getattr(a, "circuit_state", "closed") == "half_open" else 2),
                 -a.trust_score,
             ),
         )

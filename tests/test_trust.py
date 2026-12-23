@@ -205,6 +205,23 @@ class TestTrustScore(unittest.TestCase):
             self.assertEqual(closed.recent_fail_streak, 0)
             self.assertIsNone(closed.last_failure_at)
 
+    def test_two_failure_soft_demotion_enters_half_open_after_cooldown(self):
+        """A 2-failure blip stays closed (penalized) during cooldown, then probes via half_open."""
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, "soft_half_open.db"),
+                circuit_cooldown_sec=0.08,
+            )
+            for _ in range(2):
+                reg.record_invocation("shop-tea-001", ok=False, latency_ms=260)
+            mid = reg.get_agent("shop-tea-001")
+            self.assertEqual(mid.circuit_state, "closed")
+            self.assertFalse(mid.circuit_open)
+            _time.sleep(0.11)
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "half_open")
+
     def test_update_verification_recomputes_trust(self):
         """Updating verification score persists verify_reason and recomputes trust_score."""
         with tempfile.TemporaryDirectory() as tmpdir:

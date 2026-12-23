@@ -292,6 +292,34 @@ class TestRuleEngine(unittest.TestCase):
             self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "closed")
             self.assertEqual(reg.get_agent("shop-tea-001").recent_fail_streak, 0)
 
+    def test_unverified_nodes_do_not_starve_verified_half_open_probe(self):
+        """Even with 3+ unverified nodes present, a verified half_open node still gets probed."""
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, "no_starve.db"),
+                circuit_cooldown_sec=0.05,
+            )
+            for i in range(4):
+                reg.create_agent(
+                    AgentCreate(
+                        name=f"未验真节点{i}",
+                        description="unverified",
+                        capabilities=["price.quote"],
+                        endpoint=f"http://127.0.0.1:5999{i}/invoke",
+                    ),
+                    base_url="http://localhost:8000",
+                )
+            for _ in range(3):
+                reg.record_invocation("shop-tea-001", ok=False, latency_ms=240)
+            _time.sleep(0.08)
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "half_open")
+
+            run = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 1})
+            self.assertIn("shop-tea-001", run.result["half_open_probes"])
+            self.assertIn("shop-tea-001", run.result["recovered_agents"])
+
 
 if __name__ == "__main__":
     unittest.main()
