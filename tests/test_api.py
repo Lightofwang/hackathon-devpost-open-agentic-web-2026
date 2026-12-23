@@ -369,12 +369,27 @@ class TestAPIEndpoints(unittest.TestCase):
             "reg-catalog",
             "modal-agent-catalog",
             "toast-container",
+            "btn-reverify-agent",
+            "modal-circuit-badge",
+            "initial-agents-data",
+            "stat-verified-count",
+            "stat-open-circuits",
         ]
         for elem_id in required_ids:
             self.assertIn(elem_id, html)
         self.assertNotIn("cdn.", html.lower())
         self.assertNotIn("unpkg.com", html.lower())
         self.assertNotIn("jsdelivr.net", html.lower())
+        # Verify SSR rendered real agent cards immediately (no loading flash)
+        self.assertIn("shop-tea-001", html)
+        self.assertNotIn("正在加载智能体清单", html)
+        # Verify zero emoji icons in UI markup & script
+        import re
+        pat = re.compile(r'[\U0001F000-\U0001FAFF\U00002600-\U000027BF\u23F0-\u23FF\u2B50-\u2B55\u25B6\u23F8\u23ED\u2705\u274C\u26A0\uFE0F\u2713\u2714\u2716\u2794]')
+        self.assertEqual(pat.findall(html), [])
+        with open("static/app.js", encoding="utf-8") as f:
+            js_text = f.read()
+        self.assertEqual(pat.findall(js_text), [])
 
 
 if __name__ == "__main__":

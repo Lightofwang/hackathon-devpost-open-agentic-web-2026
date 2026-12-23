@@ -1,7 +1,22 @@
 /**
  * AgentBazaar — Browser Agent Runtime & Interactive UI
- * Conforms to Open Agentic Web specification
+ * Conforms to Open Agentic Web specification (Zero-CDN, Zero-Emoji inline SVG icons)
  */
+
+const ICON_SVG = (name, cls = 'icon-svg') =>
+  `<svg class="${cls}" aria-hidden="true"><use href="#icon-${name}"/></svg>`;
+
+const VERIFY_REASON_LABELS = {
+  verified_local_manifest: '本地清单已验真',
+  verified_same_origin: '同源端点已验真',
+  verified_external_manifest: '外部 Manifest 签名已验真',
+  external_signature_unverified: '外部签名校验不匹配',
+  domain_manifest_mismatch: '域名 Manifest 未包含该端点',
+  unverified_external_domain: '外部域名无法验真',
+  missing_endpoint: '缺少调用端点',
+  invalid_endpoint_url: '端点 URL 非法',
+  legacy_unknown: '历史记录（建议重新验真）',
+};
 
 const app = {
   // Application State
@@ -45,6 +60,25 @@ const app = {
       .replace(/'/g, '&#39;');
   },
 
+  verifyReasonLabel(reason) {
+    return VERIFY_REASON_LABELS[reason] || reason || '未记录';
+  },
+
+  circuitBadgeHtml(agent) {
+    const state = agent.circuit_state || (agent.circuit_open || agent.verification?.circuit_open ? 'open' : 'closed');
+    if (state === 'open') {
+      return `<span class="badge badge-danger" title="连续失败触发熔断隔离">${ICON_SVG('shield-alert')}熔断隔离</span>`;
+    }
+    if (state === 'half_open') {
+      return `<span class="badge badge-warning" title="冷却结束，等待半开试探探测">${ICON_SVG('refresh')}半开探测</span>`;
+    }
+    const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? 30;
+    if (verifiable < 15) {
+      return `<span class="badge badge-warning" title="来源尚未通过 Manifest 验真">${ICON_SVG('alert-triangle')}未验真</span>`;
+    }
+    return '';
+  },
+
   showToast(message, type = 'ok') {
     const container = document.getElementById('toast-container');
     if (!container) return;
@@ -57,12 +91,39 @@ const app = {
     }, 4500);
   },
 
-  // Initialize
+  // Initialize (hydrate immediately from SSR JSON if available)
   async init() {
     this.bindEvents();
     this.loadLLMSettings();
+
+    const ssrEl = document.getElementById('initial-agents-data');
+    if (ssrEl && ssrEl.textContent) {
+      try {
+        const parsed = JSON.parse(ssrEl.textContent);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          this.state.agents = parsed;
+          this.renderMarketplace();
+          this.updateStats();
+          this.renderScenarioForm();
+          this._syncInitialTabFromHash();
+          return;
+        }
+      } catch (err) {
+        console.warn('SSR hydration parse failed, falling back to fetch:', err);
+      }
+    }
+
     await this.fetchAgents();
     this.renderScenarioForm();
+    this._syncInitialTabFromHash();
+  },
+
+  _syncInitialTabFromHash() {
+    const validTabs = ['market', 'playground', 'trust', 'cross-site', 'settings'];
+    const raw = (window.location.hash || '').replace(/^#/, '').trim();
+    if (validTabs.includes(raw) && raw !== 'market') {
+      this.switchTab(raw);
+    }
   },
 
   bindEvents() {
@@ -87,6 +148,9 @@ const app = {
 
     if (tabId === 'trust') {
       this.renderTrustBoard();
+    }
+    if (window.location.hash !== `#${tabId}`) {
+      history.replaceState(null, '', tabId === 'market' ? window.location.pathname : `#${tabId}`);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   },
@@ -122,7 +186,9 @@ const app = {
       this.updateStats();
     } catch (err) {
       const cont = document.getElementById('agents-container');
-      if (cont) cont.innerHTML = `<div class="empty-state">❌ 获取智能体列表失败: ${err.message}</div>`;
+      if (cont) {
+        cont.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${ICON_SVG('x-circle', 'empty-svg')}<p>获取智能体列表失败: ${this.escapeHtml(err.message)}</p></div>`;
+      }
     }
   },
 
@@ -134,13 +200,20 @@ const app = {
   updateStats() {
     const countEl = document.getElementById('stat-agent-count');
     const avgTrustEl = document.getElementById('stat-avg-trust');
-    if (!this.state.agents.length) return;
+    const verifiedEl = document.getElementById('stat-verified-count');
+    const openCircuitsEl = document.getElementById('stat-open-circuits');
+    const total = this.state.agents.length;
+    if (!total) return;
 
-    if (countEl) countEl.innerText = this.state.agents.length;
+    if (countEl) countEl.innerText = total;
     const avg = Math.round(
-      this.state.agents.reduce((acc, a) => acc + (a.trust_score || 0), 0) / this.state.agents.length
+      this.state.agents.reduce((acc, a) => acc + (a.trust_score || 0), 0) / total
     );
     if (avgTrustEl) avgTrustEl.innerText = avg;
+    const verifiedCount = this.state.agents.filter(a => (a.trust_breakdown?.verifiable ?? 0) >= 15).length;
+    if (verifiedEl) verifiedEl.innerText = `${verifiedCount}/${total}`;
+    const openCount = this.state.agents.filter(a => a.circuit_state === 'open' || a.circuit_open).length;
+    if (openCircuitsEl) openCircuitsEl.innerText = openCount;
   },
 
   filterByCapability(cap) {
@@ -160,15 +233,15 @@ const app = {
     this.renderMarketplace();
   },
 
-  getAgentAvatar(agent) {
+  getAgentIconName(agent) {
     const id = agent.id || '';
-    if (id.includes('tea')) return '🍵';
-    if (id.includes('flower')) return '🌸';
-    if (id.includes('book')) return '📚';
-    if (id.includes('repair')) return '🔧';
-    if (id.includes('cafe')) return '☕';
-    if (id.includes('stationery')) return '🖌️';
-    return '🏪';
+    if (id.includes('tea')) return 'leaf';
+    if (id.includes('flower')) return 'flower';
+    if (id.includes('book')) return 'book';
+    if (id.includes('repair')) return 'wrench';
+    if (id.includes('cafe')) return 'coffee';
+    if (id.includes('stationery')) return 'pen-tool';
+    return 'store';
   },
 
   getTrustBadgeClass(score) {
@@ -203,7 +276,7 @@ const app = {
     if (filtered.length === 0) {
       container.innerHTML = `
         <div class="empty-state" style="grid-column: 1 / -1;">
-          <span class="empty-icon">🔍</span>
+          ${ICON_SVG('search', 'empty-svg')}
           <p>未找到匹配的商家智能体</p>
           <small>请尝试调整搜索词或能力筛选标签</small>
         </div>
@@ -212,7 +285,7 @@ const app = {
     }
 
     container.innerHTML = filtered.map(agent => {
-      const avatar = this.getAgentAvatar(agent);
+      const iconName = this.getAgentIconName(agent);
       const trustClass = this.getTrustBadgeClass(agent.trust_score);
       const successRate = agent.calls_total > 0
         ? Math.round((agent.calls_ok / agent.calls_total) * 100)
@@ -221,33 +294,33 @@ const app = {
       const capsHtml = agent.capabilities.map(c => `
         <span class="cap-badge">${this.escapeHtml(c)}</span>
       `).join('');
-      const circuitBadge = agent.circuit_open
-        ? `<span class="badge badge-danger" title="连续失败触发熔断">⚡ 熔断保护</span>`
-        : '';
+      const statusBadge = this.circuitBadgeHtml(agent);
 
       return `
-        <div class="agent-card" onclick="app.openAgentDetail('${this.escapeHtml(agent.id)}')">
+        <div class="agent-card" role="button" tabindex="0"
+             onclick="app.openAgentDetail('${this.escapeHtml(agent.id)}')"
+             onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();app.openAgentDetail('${this.escapeHtml(agent.id)}');}">
           <div>
             <div class="agent-card-top">
               <div class="agent-card-title">
-                <span class="agent-avatar">${avatar}</span>
+                <span class="agent-avatar-box">${ICON_SVG(iconName)}</span>
                 <div>
                   <h3>${this.escapeHtml(agent.name)}</h3>
                   <span class="mono-id">${this.escapeHtml(agent.id)}</span>
                 </div>
               </div>
               <div style="display:flex; flex-direction:column; align-items:flex-end; gap:0.25rem;">
-                <span class="trust-badge ${trustClass}">
-                  🛡️ ${agent.trust_score} 分
+                <span class="trust-badge tabular ${trustClass}">
+                  ${ICON_SVG('shield')} ${agent.trust_score} 分
                 </span>
-                ${circuitBadge}
+                ${statusBadge}
               </div>
             </div>
             <p class="agent-desc">${this.escapeHtml(agent.description)}</p>
             <div class="caps-row">${capsHtml}</div>
           </div>
 
-          <div class="agent-card-bottom">
+          <div class="agent-card-bottom tabular">
             <span>成功率: <strong>${successRate}%</strong> (${agent.calls_ok}/${agent.calls_total})</span>
             <span>p50: <strong>${agent.p50_latency_ms}ms</strong></span>
             <span>${this.escapeHtml(agent.price_range)}</span>
@@ -261,7 +334,11 @@ const app = {
   isLowTrustAgent(agent) {
     const score = typeof agent.trust_score === 'number' ? agent.trust_score : 80;
     const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? 30;
-    const circuitOpen = Boolean(agent.circuit_open || agent.verification?.circuit_open);
+    const circuitOpen = Boolean(
+      agent.circuit_state === 'open' ||
+      agent.circuit_open ||
+      agent.verification?.circuit_open
+    );
     return score < 50 || verifiable < 15 || circuitOpen;
   },
 
@@ -272,13 +349,13 @@ const app = {
     const modal = document.getElementById('modal-risk-warning');
     const detail = document.getElementById('risk-warning-detail');
     const verifiable = agent.trust_breakdown?.verifiable ?? agent.verification?.verifiable_score ?? '未知';
-    const circuitMsg = (agent.circuit_open || agent.verification?.circuit_open)
-      ? '，且当前处于<strong>连续失败熔断状态</strong>'
+    const circuitMsg = (agent.circuit_state === 'open' || agent.circuit_open || agent.verification?.circuit_open)
+      ? '，且当前处于<strong>连续失败熔断隔离状态</strong>'
       : '';
     if (detail) {
       detail.innerHTML = `
         <strong>风险警告：</strong>智能体 <strong>${this.escapeHtml(agent.name || agent.id)}</strong> (<code>${this.escapeHtml(agent.id)}</code>)
-        当前综合信任分为 <strong>${agent.trust_score} 分</strong>（来源验真得分：${verifiable}/30${circuitMsg}），
+        当前综合信任分为 <strong>${this.escapeHtml(agent.trust_score)} 分</strong>（来源验真得分：${this.escapeHtml(verifiable)}/30${circuitMsg}），
         低于安全推荐阈值（50 分或未通过域名 Manifest 验真）。继续调用存在响应失败或返回不可信数据风险。
       `;
     }
@@ -298,40 +375,67 @@ const app = {
     }
   },
 
+  _syncDetailTrustUI(agent) {
+    const badge = document.getElementById('modal-trust-badge');
+    badge.innerText = agent.trust_score;
+    badge.className = `trust-badge-large tabular ${this.getTrustBadgeClass(agent.trust_score)}`;
+
+    const bk = agent.trust_breakdown || { verifiable: 30, success_rate: 38, latency: 28 };
+    document.getElementById('bar-val-verifiable').innerText = `${bk.verifiable} / 30`;
+    document.getElementById('bar-fill-verifiable').style.width = `${(bk.verifiable / 30) * 100}%`;
+
+    document.getElementById('bar-val-success').innerText = `${bk.success_rate} / 40`;
+    document.getElementById('bar-fill-success').style.width = `${(bk.success_rate / 40) * 100}%`;
+
+    document.getElementById('bar-val-latency').innerText = `${bk.latency} / 30`;
+    document.getElementById('bar-fill-latency').style.width = `${(bk.latency / 30) * 100}%`;
+
+    document.getElementById('modal-stat-total').innerText = agent.calls_total;
+    document.getElementById('modal-stat-ok').innerText = agent.calls_ok;
+    document.getElementById('modal-stat-p50').innerText = `${agent.p50_latency_ms}ms`;
+    document.getElementById('modal-stat-price').innerText = agent.price_range;
+    const hoursEl = document.getElementById('modal-stat-hours');
+    if (hoursEl) hoursEl.innerText = agent.hours || '09:00–21:00';
+
+    const verifySummary = document.getElementById('modal-verify-summary');
+    if (verifySummary) {
+      const reasonTxt = this.verifyReasonLabel(agent.verify_reason);
+      const ts = agent.verified_at ? new Date(agent.verified_at).toLocaleString('zh-CN', { hour12: false }) : '未记录';
+      verifySummary.innerText = `${reasonTxt} · 上次验真: ${ts}`;
+    }
+
+    const circuitBadge = document.getElementById('modal-circuit-badge');
+    if (circuitBadge) {
+      const cs = agent.circuit_state || (agent.circuit_open ? 'open' : 'closed');
+      if (cs === 'open') {
+        circuitBadge.className = 'badge badge-danger';
+        circuitBadge.innerHTML = `${ICON_SVG('shield-alert')}熔断隔离 (连败 ${agent.recent_fail_streak || 0})`;
+      } else if (cs === 'half_open') {
+        circuitBadge.className = 'badge badge-warning';
+        circuitBadge.innerHTML = `${ICON_SVG('refresh')}半开探测 (待恢复)`;
+      } else {
+        circuitBadge.className = 'badge badge-success';
+        circuitBadge.innerHTML = `${ICON_SVG('check-circle')}正常运行`;
+      }
+    }
+  },
+
   // Agent Detail & Interactive Test Invoke
   async openAgentDetail(agentId) {
     try {
       const agent = await this.api(`/api/agents/${agentId}`);
       this.state.selectedAgent = agent;
 
-      document.getElementById('modal-agent-avatar').innerText = this.getAgentAvatar(agent);
+      const avatarEl = document.getElementById('modal-agent-avatar');
+      if (avatarEl) avatarEl.innerHTML = ICON_SVG(this.getAgentIconName(agent));
       document.getElementById('modal-agent-name').innerText = agent.name;
       document.getElementById('modal-agent-id').innerText = agent.id;
       document.getElementById('modal-agent-desc').innerText = agent.description;
 
       const capsRow = document.getElementById('modal-agent-caps');
-      capsRow.innerHTML = agent.capabilities.map(c => `<span class="cap-badge">${c}</span>`).join('');
+      capsRow.innerHTML = agent.capabilities.map(c => `<span class="cap-badge">${this.escapeHtml(c)}</span>`).join('');
 
-      const badge = document.getElementById('modal-trust-badge');
-      badge.innerText = agent.trust_score;
-      badge.className = `trust-badge-large ${this.getTrustBadgeClass(agent.trust_score)}`;
-
-      const bk = agent.trust_breakdown || { verifiable: 30, success_rate: 38, latency: 28 };
-      document.getElementById('bar-val-verifiable').innerText = `${bk.verifiable} / 30`;
-      document.getElementById('bar-fill-verifiable').style.width = `${(bk.verifiable / 30) * 100}%`;
-
-      document.getElementById('bar-val-success').innerText = `${bk.success_rate} / 40`;
-      document.getElementById('bar-fill-success').style.width = `${(bk.success_rate / 40) * 100}%`;
-
-      document.getElementById('bar-val-latency').innerText = `${bk.latency} / 30`;
-      document.getElementById('bar-fill-latency').style.width = `${(bk.latency / 30) * 100}%`;
-
-      document.getElementById('modal-stat-total').innerText = agent.calls_total;
-      document.getElementById('modal-stat-ok').innerText = agent.calls_ok;
-      document.getElementById('modal-stat-p50').innerText = `${agent.p50_latency_ms}ms`;
-      document.getElementById('modal-stat-price').innerText = agent.price_range;
-      const hoursEl = document.getElementById('modal-stat-hours');
-      if (hoursEl) hoursEl.innerText = agent.hours || '09:00–21:00';
+      this._syncDetailTrustUI(agent);
 
       const catalogBox = document.getElementById('modal-agent-catalog');
       if (catalogBox) {
@@ -341,7 +445,7 @@ const app = {
           catalogBox.innerHTML = `<span style="color:var(--text-muted); font-weight:600;">上架商品（点击试查价）:</span>` +
             items.map(c => `
               <button type="button" class="catalog-chip" onclick="app.prefillCatalogInvoke('${this.escapeHtml(c.item)}')">
-                ${this.escapeHtml(c.item)} · ¥${c.unit_price} (${c.stock}${this.escapeHtml(c.unit || '份')})
+                ${this.escapeHtml(c.item)} · ¥${this.escapeHtml(c.unit_price)} (${this.escapeHtml(c.stock)}${this.escapeHtml(c.unit || '份')})
               </button>
             `).join('');
         } else {
@@ -351,13 +455,41 @@ const app = {
       }
 
       const select = document.getElementById('invoke-capability-select');
-      select.innerHTML = agent.capabilities.map(c => `<option value="${c}">${c}</option>`).join('');
+      select.innerHTML = agent.capabilities.map(c => `<option value="${this.escapeHtml(c)}">${this.escapeHtml(c)}</option>`).join('');
       this.onInvokeCapChange(agent.capabilities[0]);
 
       document.getElementById('invoke-result-container').style.display = 'none';
       document.getElementById('modal-agent-detail').classList.add('active');
     } catch (err) {
-      alert(`无法加载智能体详情: ${err.message}`);
+      this.showToast(`无法加载智能体详情: ${err.message}`, 'error');
+    }
+  },
+
+  async reverifySelectedAgent() {
+    if (!this.state.selectedAgent) return;
+    const btn = document.getElementById('btn-reverify-agent');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `${ICON_SVG('refresh')} 验真中...`;
+    }
+    try {
+      const res = await this.api(`/api/agents/${this.state.selectedAgent.id}/verify`, {
+        method: 'POST'
+      });
+      this.state.selectedAgent = res.agent;
+      this._syncDetailTrustUI(res.agent);
+      await this.fetchAgents();
+      const label = this.verifyReasonLabel(res.verify_reason);
+      const delta = res.trust_score_after - res.trust_score_before;
+      const deltaText = delta === 0 ? '无变化' : (delta > 0 ? `+${delta}` : `${delta}`);
+      this.showToast(`重新验真完成：${label}（验真分 ${res.verifiable_before}→${res.verifiable_after}，总分 ${deltaText}）`, res.verifiable_after >= 15 ? 'ok' : 'warn');
+    } catch (err) {
+      this.showToast(`重新验真失败: ${err.message}`, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = `${ICON_SVG('refresh')} 重新验真`;
+      }
     }
   },
 
@@ -375,9 +507,9 @@ const app = {
     } else if (cap === 'stock.check') {
       input.value = JSON.stringify({ item: firstCatalogItem });
     } else if (cap === 'order.status') {
-      input.value = JSON.stringify({ order_id: "ORD-2026-88992" });
+      input.value = JSON.stringify({ order_id: 'ORD-2026-88992' });
     } else if (cap === 'appointment.book') {
-      input.value = JSON.stringify({ service: "到店体验", slot: "明日 14:00–15:30", customer_name: "体验者" });
+      input.value = JSON.stringify({ service: '到店体验', slot: '明日 14:00–15:30', customer_name: '体验者' });
     } else {
       input.value = JSON.stringify({});
     }
@@ -400,7 +532,6 @@ const app = {
   async executeTestInvoke() {
     if (!this.state.selectedAgent) return;
 
-    // Low-trust risk gate
     const proceed = await this.confirmRiskyAgentInvoke(this.state.selectedAgent);
     if (!proceed) return;
 
@@ -412,7 +543,7 @@ const app = {
     try {
       params = JSON.parse(paramsRaw);
     } catch (e) {
-      alert('请输入合法的 JSON 参数');
+      this.showToast('请输入合法的 JSON 参数', 'warn');
       return;
     }
 
@@ -445,16 +576,12 @@ const app = {
       await this.fetchAgents();
       const updated = await this.api(`/api/agents/${this.state.selectedAgent.id}`);
       this.state.selectedAgent = updated;
-      document.getElementById('modal-trust-badge').innerText = updated.trust_score;
-      document.getElementById('modal-trust-badge').className = `trust-badge-large ${this.getTrustBadgeClass(updated.trust_score)}`;
-      document.getElementById('modal-stat-total').innerText = updated.calls_total;
-      document.getElementById('modal-stat-ok').innerText = updated.calls_ok;
-      document.getElementById('modal-stat-p50').innerText = `${updated.p50_latency_ms}ms`;
+      this._syncDetailTrustUI(updated);
     } catch (err) {
-      alert(`调用失败: ${err.message}`);
+      this.showToast(`调用失败: ${err.message}`, 'error');
     } finally {
       btn.disabled = false;
-      btn.innerHTML = '<span>⚡</span> 发起调用';
+      btn.innerHTML = `${ICON_SVG('zap')} 发起调用`;
     }
   },
 
@@ -519,7 +646,7 @@ const app = {
       document.getElementById('form-register-agent').reset();
       await this.fetchAgents();
       this.switchTab('market');
-      this.showToast(`智能体 "${name}" (${created.id}) 发布成功，初始信任分 ${created.trust_score} 分！`);
+      this.showToast(`智能体 "${name}" (${created.id}) 发布成功，初始信任分 ${created.trust_score} 分`);
     } catch (err) {
       this.showToast(`发布失败: ${err.message}`, 'error');
     }
@@ -547,64 +674,66 @@ const app = {
     if (this.state.activeScenario === 'compare-price') {
       formCont.innerHTML = `
         <div class="form-group">
-          <label>对比商品品类/名称</label>
+          <label for="play-item">对比商品品类/名称</label>
           <input type="text" id="play-item" class="form-input" value="龙井 250g">
         </div>
         <div class="form-group">
-          <label>采购数量</label>
+          <label for="play-qty">采购数量</label>
           <input type="number" id="play-qty" class="form-input" value="2" min="1" max="100">
         </div>
       `;
       presetsCont.innerHTML = `
-        <span class="preset-chip" onclick="app.setPlaygroundPreset('龙井 250g', 2)">西湖龙井 250g (x2)</span>
-        <span class="preset-chip" onclick="app.setPlaygroundPreset('玫瑰花束', 1)">香槟玫瑰花束 (x1)</span>
-        <span class="preset-chip" onclick="app.setPlaygroundPreset('智能体未来', 3)">《智能体未来》 (x3)</span>
-        <span class="preset-chip" onclick="app.setPlaygroundPreset('咖啡豆', 2)">精品手冲咖啡豆 (x2)</span>
+        <button type="button" class="preset-chip" onclick="app.setPlaygroundPreset('龙井 250g', 2)">西湖龙井 250g (x2)</button>
+        <button type="button" class="preset-chip" onclick="app.setPlaygroundPreset('玫瑰花束', 1)">香槟玫瑰花束 (x1)</button>
+        <button type="button" class="preset-chip" onclick="app.setPlaygroundPreset('智能体未来', 3)">《智能体未来》 (x3)</button>
+        <button type="button" class="preset-chip" onclick="app.setPlaygroundPreset('咖啡豆', 2)">精品手冲咖啡豆 (x2)</button>
       `;
     } else if (this.state.activeScenario === 'track-order') {
       formCont.innerHTML = `
         <div class="form-group">
-          <label>全网订单号</label>
+          <label for="play-order-id">全网订单号</label>
           <input type="text" id="play-order-id" class="form-input" value="ORD-2026-88992">
         </div>
       `;
       presetsCont.innerHTML = `
-        <span class="preset-chip" onclick="app.setOrderPreset('ORD-2026-88992')">ORD-2026-88992 (极客快修)</span>
-        <span class="preset-chip" onclick="app.setOrderPreset('ORD-CAFE-1082')">ORD-CAFE-1082 (转角咖啡)</span>
-        <span class="preset-chip" onclick="app.setOrderPreset('ORD-TEA-5541')">ORD-TEA-5541 (云雾茶行)</span>
+        <button type="button" class="preset-chip" onclick="app.setOrderPreset('ORD-2026-88992')">ORD-2026-88992 (极客快修)</button>
+        <button type="button" class="preset-chip" onclick="app.setOrderPreset('ORD-CAFE-1082')">ORD-CAFE-1082 (转角咖啡)</button>
+        <button type="button" class="preset-chip" onclick="app.setOrderPreset('ORD-TEA-5541')">ORD-TEA-5541 (云雾茶行)</button>
       `;
     } else if (this.state.activeScenario === 'book-appointment') {
       const appointmentAgents = this.state.agents.filter(a => a.capabilities.includes('appointment.book'));
-      const options = appointmentAgents.map(a => `<option value="${a.id}">${a.name} (${a.hours})</option>`).join('');
+      const options = appointmentAgents
+        .map(a => `<option value="${this.escapeHtml(a.id)}">${this.escapeHtml(a.name)} (${this.escapeHtml(a.hours)})</option>`)
+        .join('');
 
       formCont.innerHTML = `
         <div class="form-group">
-          <label>选择商家智能体</label>
+          <label for="play-book-merchant">选择商家智能体</label>
           <select id="play-book-merchant" class="form-input">${options}</select>
         </div>
         <div class="form-group">
-          <label>预约服务项目</label>
+          <label for="play-book-service">预约服务项目</label>
           <input type="text" id="play-book-service" class="form-input" value="精品茶席品鉴与原产地茶叶评测">
         </div>
         <div class="form-group">
-          <label>预约时段</label>
+          <label for="play-book-slot">预约时段</label>
           <input type="text" id="play-book-slot" class="form-input" value="明日 15:00–16:30">
         </div>
         <div class="form-row">
           <div class="form-group col-half">
-            <label>预约人姓名</label>
+            <label for="play-book-name">预约人姓名</label>
             <input type="text" id="play-book-name" class="form-input" value="李先生">
           </div>
           <div class="form-group col-half">
-            <label>联系电话</label>
+            <label for="play-book-contact">联系电话</label>
             <input type="text" id="play-book-contact" class="form-input" value="13800138000">
           </div>
         </div>
       `;
       presetsCont.innerHTML = `
-        <span class="preset-chip" onclick="app.setAppointmentPreset('shop-tea-001', '特级龙井现场冲泡品鉴', '明日 15:00–16:30')">云雾茶行品茶</span>
-        <span class="preset-chip" onclick="app.setAppointmentPreset('service-repair-004', '屏幕总成快速更换与全面除尘', '周六 10:30–12:00')">极客快修换屏</span>
-        <span class="preset-chip" onclick="app.setAppointmentPreset('shop-book-003', '周末开放网络与智能体读书沙龙席位', '周日 14:00–17:00')">书肆读书会</span>
+        <button type="button" class="preset-chip" onclick="app.setAppointmentPreset('shop-tea-001', '特级龙井现场冲泡品鉴', '明日 15:00–16:30')">云雾茶行品茶</button>
+        <button type="button" class="preset-chip" onclick="app.setAppointmentPreset('service-repair-004', '屏幕总成快速更换与全面除尘', '周六 10:30–12:00')">极客快修换屏</button>
+        <button type="button" class="preset-chip" onclick="app.setAppointmentPreset('shop-book-003', '周末开放网络与智能体读书沙龙席位', '周日 14:00–17:00')">书肆读书会</button>
       `;
     }
   },
@@ -722,7 +851,6 @@ const app = {
         engine: 'local-rule-nlu'
       };
     }
-    // Default compare-price extraction
     const qtyMatch = text.match(/(\d+)\s*[份个箱盒斤套]/);
     const qty = qtyMatch ? parseInt(qtyMatch[1], 10) : (fallbackPayload.quantity || 2);
     const knownItems = ['龙井 250g', '龙井', '碧螺春', '普洱', '红茶', '玫瑰花束', '玫瑰', '百合', '向日葵', '智能体未来', '咖啡豆', '宣纸', '毛笔'];
@@ -757,22 +885,22 @@ const app = {
   },
 
   updatePauseButtonsUI() {
-    const pauseIcon = document.getElementById('pause-icon');
+    const pauseSvg = document.getElementById('pause-icon-svg');
     const pauseText = document.getElementById('pause-text');
     const statusDot = document.querySelector('.status-indicator');
     const statusText = document.getElementById('runtime-status-text');
     const btnStep = document.getElementById('btn-run-step');
 
     if (this.state.isPaused) {
-      if (pauseIcon) pauseIcon.innerText = '▶';
+      if (pauseSvg) pauseSvg.innerHTML = `<use href="#icon-play"/>`;
       if (pauseText) pauseText.innerText = '继续';
       if (statusDot) statusDot.className = 'status-indicator paused';
       if (statusText) statusText.innerText = this.state.isTakeover
-        ? '🕹️ 人类已接管：可修改下方参数/节点，再点“应用并继续”或“单步执行”'
-        : '⏸ 运行时已暂停在真实执行门控前，可单步推进或接管';
+        ? '人类已接管：可修改下方参数/节点，再点“应用修改并继续”或“应用并单步执行”'
+        : '运行时已暂停在执行门控前，可单步推进或接管';
       if (btnStep) btnStep.disabled = false;
     } else {
-      if (pauseIcon) pauseIcon.innerText = '⏸';
+      if (pauseSvg) pauseSvg.innerHTML = `<use href="#icon-pause"/>`;
       if (pauseText) pauseText.innerText = '暂停';
       if (statusDot) statusDot.className = 'status-indicator running';
       if (statusText) statusText.innerText = '浏览器 Agent Runtime 实时协作执行中...';
@@ -824,8 +952,8 @@ const app = {
     if (listEl && this.state.discoveredCandidates) {
       listEl.innerHTML = this.state.discoveredCandidates.map(ag => `
         <label class="takeover-agent-item">
-          <input type="checkbox" name="takeover-agent-cb" value="${ag.id}" checked>
-          <span>${ag.name || ag.id} (信任分 ${ag.trust_score ?? 80})</span>
+          <input type="checkbox" name="takeover-agent-cb" value="${this.escapeHtml(ag.id)}" checked>
+          <span>${this.escapeHtml(ag.name || ag.id)} (信任分 ${this.escapeHtml(ag.trust_score ?? 80)})</span>
         </label>
       `).join('');
     }
@@ -839,7 +967,7 @@ const app = {
       try {
         this.state.runtimeOverrideParams = JSON.parse(paramsEl.value);
       } catch (e) {
-        alert('接管参数 JSON 格式不正确，将保留原参数');
+        this.showToast('接管参数 JSON 格式不正确，将保留原参数', 'warn');
       }
     }
     const cbs = document.querySelectorAll('input[name="takeover-agent-cb"]');
@@ -935,7 +1063,7 @@ const app = {
     document.getElementById('timeline-counter').innerText = '0 步';
     document.getElementById('result-content-container').innerHTML = `
       <div class="empty-state">
-        <span class="empty-icon">⏳</span>
+        ${ICON_SVG('clock', 'empty-svg')}
         <p>浏览器 Runtime 正在分步执行协作...</p>
       </div>
     `;
@@ -1120,6 +1248,7 @@ const app = {
 
         const tScore = ag.trust_score ?? 80;
         const lowTrust = this.isLowTrustAgent(ag);
+        const cState = ag.circuit_state || ag.verification?.circuit_state || 'closed';
         let allowInvoke = true;
         if (lowTrust) {
           allowInvoke = await this.confirmRiskyAgentInvoke(ag);
@@ -1131,12 +1260,15 @@ const app = {
           action: 'verify_trust',
           status: (!lowTrust || allowInvoke) ? 'success' : 'failed',
           detail: {
-            message: !lowTrust
-              ? `校验 '${ag.name || ag.id}' 信任分：${tScore} 分（验证通过）`
-              : (allowInvoke
-                  ? `⚠️ 低信任分 (${tScore} 分)，人工确认后放行调用`
-                  : `🛡️ 低信任分 (${tScore} 分)，已拦截调用`),
+            message: cState === 'half_open'
+              ? `熔断冷却结束，允许 '${ag.name || ag.id}' 执行半开试探探测（当前 ${tScore} 分）`
+              : (!lowTrust
+                  ? `校验 '${ag.name || ag.id}' 信任分：${tScore} 分（验证通过）`
+                  : (allowInvoke
+                      ? `低信任分 (${tScore} 分)，人工确认后放行调用`
+                      : `低信任分 (${tScore} 分)，已拦截调用`)),
             trust_score: tScore,
+            circuit_state: cState,
             verification: ag.verification || ag.trust_breakdown || {}
           },
           latency_ms: 6
@@ -1164,7 +1296,6 @@ const app = {
 
       await this.waitStepGate();
 
-      // Helper to invoke either local or external endpoint
       const invokeTarget = async (ag, capability, callParams) => {
         const ep = ag.endpoint || `/api/agents/${ag.id}/invoke`;
         const isLocal = !isExternalManifest && (
@@ -1200,12 +1331,21 @@ const app = {
         const invokeResults = await Promise.all(
           approvedAgents.map(ag => invokeTarget(ag, 'price.quote', {
             item: params.item || '龙井 250g',
-            quantity: Number(params.quantity || 2)
+            quantity: Math.max(1, Number(params.quantity || 2))
           }))
         );
 
         const quotes = [];
         for (const r of invokeResults) {
+          if (r.ok && r.result && typeof r.result === 'object') {
+            const ship = typeof r.result.shipping_fee === 'number'
+              ? r.result.shipping_fee
+              : (r.result.total >= 99 ? 0 : 8);
+            r.result.shipping_fee = ship;
+            r.result.landed_total = typeof r.result.landed_total === 'number'
+              ? r.result.landed_total
+              : (r.result.total + ship);
+          }
           this.pushRuntimeStep({
             step: this.state.runSteps.length + 1,
             agent_id: r.agent_id,
@@ -1220,12 +1360,20 @@ const app = {
         await this.waitStepGate();
 
         const inStockQuotes = quotes.filter(q => q.in_stock !== false);
+        const outOfStockFiltered = quotes.length - inStockQuotes.length;
         const rankedPool = inStockQuotes.length ? inStockQuotes : quotes;
-        rankedPool.sort((a, b) => a.total - b.total);
-        quotes.sort((a, b) => (a.in_stock === false ? 1 : 0) - (b.in_stock === false ? 1 : 0) || a.total - b.total);
+        rankedPool.sort((a, b) => (a.landed_total ?? a.total) - (b.landed_total ?? b.total) || a.total - b.total);
+        quotes.sort((a, b) =>
+          (a.in_stock === false ? 1 : 0) - (b.in_stock === false ? 1 : 0) ||
+          (a.landed_total ?? a.total) - (b.landed_total ?? b.total)
+        );
         const best = rankedPool[0] || null;
-        const worstTotal = rankedPool.length ? Math.max(...rankedPool.map(q => q.total)) : 0;
-        const savingsCny = best && rankedPool.length >= 2 ? Math.max(0, worstTotal - best.total) : 0;
+        const bestLanded = best ? (best.landed_total ?? best.total) : 0;
+        const worstLanded = rankedPool.length ? Math.max(...rankedPool.map(q => q.landed_total ?? q.total)) : 0;
+        const savingsCny = best && rankedPool.length >= 2 ? Math.max(0, worstLanded - bestLanded) : 0;
+        const maxShip = rankedPool.length ? Math.max(...rankedPool.map(q => q.shipping_fee ?? 0)) : 0;
+        const shippingSavedCny = best && rankedPool.length >= 2 ? Math.max(0, maxShip - (best.shipping_fee ?? 0)) : 0;
+
         this.pushRuntimeStep({
           step: this.state.runSteps.length + 1,
           agent_id: 'browser-runtime',
@@ -1233,10 +1381,13 @@ const app = {
           status: best ? 'success' : 'failed',
           detail: {
             message: best
-              ? `并行比价汇总完成：共 ${quotes.length} 家报价，最低总价 ¥${best.total}（${best.merchant}，节省 ¥${savingsCny}）`
+              ? `到手价汇总完成：已对比 ${quotes.length} 家（缺货过滤 ${outOfStockFiltered} 家），最低实付 ¥${bestLanded}（${(best.shipping_fee ?? 0) === 0 ? '包邮' : `含运费 ¥${best.shipping_fee}`}，${best.merchant}，省 ¥${savingsCny}）`
               : '未收到有效报价',
             lowest_total: best ? best.total : 0,
-            savings_cny: savingsCny
+            lowest_landed_total: bestLanded,
+            savings_cny: savingsCny,
+            shipping_saved_cny: shippingSavedCny,
+            out_of_stock_filtered: outOfStockFiltered
           },
           latency_ms: 4
         });
@@ -1244,12 +1395,14 @@ const app = {
         finalResult = {
           scenario: 'compare-price',
           item: params.item || '龙井 250g',
-          quantity: Number(params.quantity || 2),
+          quantity: Math.max(1, Number(params.quantity || 2)),
           best_quote: best,
           all_quotes: quotes,
           savings_cny: savingsCny,
+          shipping_saved_cny: shippingSavedCny,
+          out_of_stock_filtered: outOfStockFiltered,
           summary: best
-            ? `比价完成！最低价为 ¥${best.total}（单价 ¥${best.unit_price}，来自 ${best.merchant}）`
+            ? `比价完成！最低到手价为 ¥${bestLanded}（商品 ¥${best.total} + 运费 ¥${best.shipping_fee ?? 0}，来自 ${best.merchant}）`
             : '未能获取有效报价'
         };
       } else if (activeScenario === 'track-order') {
@@ -1283,8 +1436,11 @@ const app = {
           });
         }
 
-        // Auxiliary warehouse stock check
-        const aux = allManifestAgents.find(a => (a.capabilities || []).includes('stock.check') && (!chosenTarget || a.id !== chosenTarget.id) && !this.isLowTrustAgent(a));
+        const aux = allManifestAgents.find(a =>
+          (a.capabilities || []).includes('stock.check') &&
+          (!chosenTarget || a.id !== chosenTarget.id) &&
+          !this.isLowTrustAgent(a)
+        );
         if (aux && trackRes.ok) {
           await this.waitStepGate();
           const rAux = await invokeTarget(aux, 'stock.check', { item: '订单配套礼品' });
@@ -1405,7 +1561,7 @@ const app = {
       this.state.currentRunResult = finalResult;
       this.finishRun();
     } catch (err) {
-      alert(`运行时执行异常: ${err.message}`);
+      this.showToast(`运行时执行异常: ${err.message}`, 'error');
       this.state.isRunning = false;
       this.state.isPaused = false;
       btnStart.disabled = false;
@@ -1431,7 +1587,7 @@ const app = {
     const statusDot = document.querySelector('.status-indicator');
     const statusText = document.getElementById('runtime-status-text');
     statusDot.className = 'status-indicator ready';
-    statusText.innerText = '浏览器 Agent Runtime 协作执行完成！';
+    statusText.innerText = '浏览器 Agent Runtime 协作执行完成';
 
     document.getElementById('result-status-badge').style.display = 'inline-flex';
     this.renderResultDashboard();
@@ -1452,21 +1608,21 @@ const app = {
     card.id = stepId;
     card.className = 'timeline-step-card active-step';
 
-    const actionMap = {
-      understand_intent: '🧠 理解用户意图',
-      discover_agents: '🔍 加载 Manifest 并发现智能体',
-      verify_trust: '🛡️ 校验信任分与风控门控',
-      human_takeover: '🕹️ 人类接管干预',
-      human_skip: '⏭️ 人类跳过节点',
-      invoke_quote: '💰 并行获取商家报价',
-      aggregate_quotes: '⚖️ 比价汇总分析',
-      query_status: '🚚 实时物流追踪',
-      cross_check_warehouse: '📦 跨仓出库核实',
-      check_slot_availability: '🕒 预约时段排期',
-      confirm_booking: '🎟️ 生成数字凭证',
-      generate_nl_response: '💬 生成自然语言回复'
+    const actionMeta = {
+      understand_intent: { icon: 'cpu', label: '理解用户意图' },
+      discover_agents: { icon: 'search', label: '加载 Manifest 并发现智能体' },
+      verify_trust: { icon: 'shield', label: '校验信任分与熔断门控' },
+      human_takeover: { icon: 'sliders', label: '人类接管干预' },
+      human_skip: { icon: 'skip-forward', label: '人类跳过节点' },
+      invoke_quote: { icon: 'tag', label: '并行获取商家报价' },
+      aggregate_quotes: { icon: 'scale', label: '到手价汇总分析' },
+      query_status: { icon: 'truck', label: '实时物流追踪' },
+      cross_check_warehouse: { icon: 'package', label: '跨仓出库核实' },
+      check_slot_availability: { icon: 'clock', label: '预约时段排期' },
+      confirm_booking: { icon: 'ticket', label: '生成数字凭证' },
+      generate_nl_response: { icon: 'message-square', label: '生成自然语言回复' }
     };
-    const actionLabel = actionMap[step.action] || step.action;
+    const meta = actionMeta[step.action] || { icon: 'activity', label: step.action };
 
     const detailMsg = typeof step.detail === 'object' && step.detail?.message
       ? step.detail.message
@@ -1475,18 +1631,20 @@ const app = {
     card.innerHTML = `
       <div class="step-card-head">
         <div style="display:flex; align-items:center; gap:0.5rem;">
-          <span class="step-num-pill">#${step.step}</span>
-          <span class="step-agent-tag">@${step.agent_id}</span>
+          <span class="step-num-pill tabular">#${step.step}</span>
+          <span class="step-agent-tag">@${this.escapeHtml(step.agent_id)}</span>
         </div>
-        <div class="step-meta-right">
+        <div class="step-meta-right tabular">
           <span>${step.latency_ms}ms</span>
-          <span class="badge ${step.status === 'success' ? 'badge-success' : 'badge-warning'}">${step.status}</span>
+          <span class="badge ${step.status === 'success' ? 'badge-success' : 'badge-warning'}">${this.escapeHtml(step.status)}</span>
         </div>
       </div>
-      <div style="font-weight:600; font-size:0.85rem; margin-bottom:0.25rem;">${actionLabel}</div>
-      <p class="step-desc">${detailMsg}</p>
-      <button class="step-payload-toggle" onclick="app.toggleStepPayload('${stepId}')">查看 Payload 报文</button>
-      <div class="step-payload-pre" style="display:none;">${JSON.stringify(step.detail, null, 2)}</div>
+      <div class="inline-icon-heading" style="font-weight:600; font-size:0.85rem; margin-bottom:0.25rem; color:var(--primary);">
+        ${ICON_SVG(meta.icon)}<span>${this.escapeHtml(meta.label)}</span>
+      </div>
+      <p class="step-desc">${this.escapeHtml(detailMsg)}</p>
+      <button type="button" class="step-payload-toggle" onclick="app.toggleStepPayload('${stepId}')">查看 Payload 报文</button>
+      <div class="step-payload-pre" style="display:none;">${this.escapeHtml(JSON.stringify(step.detail, null, 2))}</div>
     `;
 
     list.appendChild(card);
@@ -1522,48 +1680,67 @@ const app = {
 
     const llmBanner = res.llm_response
       ? `<div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:var(--radius-md); padding:0.85rem; margin-bottom:0.9rem; font-size:0.85rem;">
-           <strong>💬 BYO LLM 自然语言回复：</strong>
+           <strong class="inline-icon-heading">${ICON_SVG('message-square')} BYO LLM 自然语言回复：</strong>
            <p style="margin-top:0.3rem; white-space:pre-wrap;">${this.escapeHtml(res.llm_response)}</p>
          </div>`
       : '';
 
     if (res.scenario === 'compare-price') {
       const best = res.best_quote;
+      const bestLanded = best ? (best.landed_total ?? best.total) : 0;
+      const bestShip = best ? (best.shipping_fee ?? 0) : 0;
       const quotes = res.all_quotes || [];
       const savingsBadge = res.savings_cny > 0
-        ? `<span class="badge badge-success" style="margin-top:0.35rem;">比最高报价省 ¥${res.savings_cny}</span>`
+        ? `<span class="badge badge-success" style="margin-top:0.35rem;">比最高到手价省 ¥${res.savings_cny}${res.shipping_saved_cny > 0 ? `（含运费省 ¥${res.shipping_saved_cny}）` : ''}</span>`
         : '';
 
-      const rows = quotes.map(q => `
-        <tr class="${best && q.merchant_id === best.merchant_id ? 'best-row' : ''}">
-          <td>
-            <strong>${this.escapeHtml(q.merchant)}</strong>
-            <br><small class="mono-meta">${this.escapeHtml(q.merchant_id)} | 来源: ${this.escapeHtml(q.source_site || 'local')}</small>
-          </td>
-          <td>¥${q.unit_price}</td>
-          <td>${q.quantity}</td>
-          <td><strong>¥${q.total}</strong></td>
-          <td>${best && q.merchant_id === best.merchant_id ? '<span class="badge badge-success">最优低价</span>' : '<span class="mono-meta">普通报价</span>'}</td>
-        </tr>
-      `).join('');
+      const rows = quotes.map(q => {
+        const landed = q.landed_total ?? q.total;
+        const ship = q.shipping_fee ?? 0;
+        const isBest = best && q.merchant_id === best.merchant_id && q.in_stock !== false;
+        const rowClass = isBest ? 'best-row' : (q.in_stock === false ? 'oos-row' : '');
+        const statusCell = q.in_stock === false
+          ? `<span class="badge badge-danger">库存不足 (${q.stock_qty ?? 0})</span>`
+          : (isBest
+              ? `<span class="badge badge-success">最优到手价</span>`
+              : (q.recovered_from_half_open
+                  ? `<span class="badge badge-warning">半开恢复</span>`
+                  : `<span class="mono-meta">现货 (${q.stock_qty ?? '—'})</span>`));
+        return `
+          <tr class="${rowClass}">
+            <td>
+              <strong>${this.escapeHtml(q.merchant)}</strong>
+              <br><small class="mono-meta">${this.escapeHtml(q.merchant_id)} · ${this.escapeHtml(q.source_site || 'local')}</small>
+            </td>
+            <td class="tabular">¥${q.unit_price} &times; ${q.quantity}</td>
+            <td class="tabular">${ship === 0 ? '包邮' : `+¥${ship}`}</td>
+            <td class="tabular"><strong>¥${landed}</strong></td>
+            <td>${statusCell}</td>
+          </tr>
+        `;
+      }).join('');
 
       container.innerHTML = `
         ${llmBanner}
         <div class="best-quote-banner">
-          <span style="font-size:0.85rem; color:#065f46; font-weight:600;">🏆 最优报价商家: ${best ? this.escapeHtml(best.merchant) : '无'}</span>
-          <div class="quote-highlight-price">¥${best ? best.total : 0}</div>
-          <p style="font-size:0.85rem; color:#047857;">商品: ${this.escapeHtml(res.item)} (数量: ${res.quantity}) | 单价: ¥${best ? best.unit_price : 0}</p>
+          <span class="inline-icon-heading" style="font-size:0.85rem; color:#065f46; font-weight:600;">
+            ${ICON_SVG('award')} 最优到手价商家: ${best ? this.escapeHtml(best.merchant) : '无'}
+          </span>
+          <div class="quote-highlight-price tabular">¥${bestLanded}</div>
+          <p class="tabular" style="font-size:0.83rem; color:#047857;">
+            ${this.escapeHtml(res.item)} (&times;${res.quantity}) · 商品 ¥${best ? best.total : 0} + ${bestShip === 0 ? '包邮' : `运费 ¥${bestShip}`}
+          </p>
           ${savingsBadge}
         </div>
 
         <table class="quote-table">
           <thead>
             <tr>
-              <th>商家 / 来源站点</th>
-              <th>单价</th>
-              <th>数量</th>
-              <th>总价</th>
-              <th>评估</th>
+              <th>商家 / 来源</th>
+              <th>单价 &times; 数量</th>
+              <th>运费</th>
+              <th>到手价</th>
+              <th>库存/评估</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
@@ -1572,23 +1749,23 @@ const app = {
     } else if (res.scenario === 'track-order') {
       const info = res.tracking_info;
       if (!info) {
-        container.innerHTML = `${llmBanner}<div class="empty-state">❌ ${res.error || '无物流追踪结果'}</div>`;
+        container.innerHTML = `${llmBanner}<div class="empty-state">${ICON_SVG('x-circle', 'empty-svg')}<p>${this.escapeHtml(res.error || '无物流追踪结果')}</p></div>`;
         return;
       }
 
       const timelineHtml = (info.timeline || []).map(tl => `
         <div class="mini-bar-row" style="margin-bottom:0.5rem;">
-          <strong style="width:50px; font-family:var(--font-mono);">${tl.time}</strong>
-          <span>${tl.event}</span>
+          <strong style="width:50px; font-family:var(--font-mono);">${this.escapeHtml(tl.time)}</strong>
+          <span>${this.escapeHtml(tl.event)}</span>
         </div>
       `).join('');
 
       container.innerHTML = `
         ${llmBanner}
         <div class="best-quote-banner" style="background:#f0f9ff; border-color:#bae6fd;">
-          <span style="font-size:0.85rem; color:#0369a1; font-weight:600;">订单追踪结果: ${info.status_text}</span>
-          <div class="quote-highlight-price" style="color:#0284c7; font-size:1.6rem;">${info.current_location}</div>
-          <p style="font-size:0.85rem; color:#0369a1;">单号: ${info.order_id} | 承运方: ${info.carrier}</p>
+          <span style="font-size:0.85rem; color:#0369a1; font-weight:600;">订单追踪结果: ${this.escapeHtml(info.status_text)}</span>
+          <div class="quote-highlight-price" style="color:#0284c7; font-size:1.55rem;">${this.escapeHtml(info.current_location)}</div>
+          <p style="font-size:0.85rem; color:#0369a1;">单号: ${this.escapeHtml(info.order_id)} | 承运方: ${this.escapeHtml(info.carrier)}</p>
         </div>
 
         <div style="background:var(--bg-surface-soft); padding:1rem; border-radius:var(--radius-md); border:1px solid var(--border-color);">
@@ -1599,7 +1776,7 @@ const app = {
     } else if (res.scenario === 'book-appointment') {
       const appt = res.appointment;
       if (!appt) {
-        container.innerHTML = `${llmBanner}<div class="empty-state">❌ ${res.error || '预约未成功'}</div>`;
+        container.innerHTML = `${llmBanner}<div class="empty-state">${ICON_SVG('x-circle', 'empty-svg')}<p>${this.escapeHtml(res.error || '预约未成功')}</p></div>`;
         return;
       }
 
@@ -1613,19 +1790,19 @@ const app = {
 
           <div class="pass-code-banner">
             <span style="font-size:0.75rem; color:var(--text-muted); display:block;">智能体验据校验码</span>
-            <div class="pass-code">${appt.confirmation_code}</div>
+            <div class="pass-code">${this.escapeHtml(appt.confirmation_code)}</div>
           </div>
 
           <div style="display:flex; flex-direction:column; gap:0.4rem; font-size:0.85rem;">
-            <div><strong>服务商家:</strong> ${appt.merchant} (${appt.merchant_id})</div>
-            <div><strong>预约项目:</strong> ${appt.service}</div>
-            <div><strong>服务时段:</strong> ${appt.slot}</div>
-            <div><strong>客户信息:</strong> ${appt.customer_name} (${appt.contact})</div>
-            <div><strong>服务地址:</strong> ${appt.address}</div>
+            <div><strong>服务商家:</strong> ${this.escapeHtml(appt.merchant)} (${this.escapeHtml(appt.merchant_id)})</div>
+            <div><strong>预约项目:</strong> ${this.escapeHtml(appt.service)}</div>
+            <div><strong>服务时段:</strong> ${this.escapeHtml(appt.slot)}</div>
+            <div><strong>客户信息:</strong> ${this.escapeHtml(appt.customer_name)} (${this.escapeHtml(appt.contact)})</div>
+            <div><strong>服务地址:</strong> ${this.escapeHtml(appt.address)}</div>
           </div>
 
           <div style="margin-top:0.85rem; padding-top:0.65rem; border-top:1px dashed #d1fae5; font-size:0.75rem; color:#047857;">
-            ${appt.instructions}
+            ${this.escapeHtml(appt.instructions)}
           </div>
         </div>
       `;
@@ -1647,29 +1824,32 @@ const app = {
 
       let grade = 'A+';
       let gradeClass = 'badge-success';
-      if (agent.trust_score < 50) { grade = 'C (风险)'; gradeClass = 'badge-danger'; }
+      if (agent.trust_score < 50) { grade = 'C 风险'; gradeClass = 'badge-danger'; }
       else if (agent.trust_score < 70) { grade = 'B'; gradeClass = 'badge-warning'; }
       else if (agent.trust_score < 85) { grade = 'A'; gradeClass = 'badge-success'; }
 
+      const circuitChip = this.circuitBadgeHtml(agent);
+
       return `
         <tr>
-          <td><strong style="font-size:1.1rem; color:var(--primary);">#${idx + 1}</strong></td>
+          <td class="tabular"><strong style="font-size:1.05rem; color:var(--primary);">#${idx + 1}</strong></td>
           <td>
-            <div style="display:flex; align-items:center; gap:0.5rem;">
-              <span style="font-size:1.25rem;">${this.getAgentAvatar(agent)}</span>
+            <div style="display:flex; align-items:center; gap:0.6rem;">
+              <span class="agent-avatar-box agent-avatar-sm">${ICON_SVG(this.getAgentIconName(agent))}</span>
               <div>
-                <strong>${agent.name}</strong>
-                <br><span class="mono-id">${agent.id}</span>
+                <strong>${this.escapeHtml(agent.name)}</strong>
+                <br><span class="mono-id">${this.escapeHtml(agent.id)}</span>
+                <div class="verify-reason-chip">${this.escapeHtml(this.verifyReasonLabel(agent.verify_reason))}</div>
               </div>
             </div>
           </td>
           <td>
-            <span class="trust-badge ${this.getTrustBadgeClass(agent.trust_score)}">
-              🛡️ ${agent.trust_score} 分
+            <span class="trust-badge tabular ${this.getTrustBadgeClass(agent.trust_score)}">
+              ${ICON_SVG('shield')} ${agent.trust_score} 分
             </span>
           </td>
           <td>
-            <div class="trust-bars-compact">
+            <div class="trust-bars-compact tabular">
               <div class="mini-bar-row">
                 <span class="mini-bar-lbl">验真 30:</span>
                 <div class="mini-bar-track">
@@ -1693,22 +1873,26 @@ const app = {
               </div>
             </div>
           </td>
-          <td>
+          <td class="tabular">
             <strong>${successRate}%</strong>
             <br><span class="mono-meta">${agent.calls_ok} / ${agent.calls_total}</span>
           </td>
-          <td><strong class="mono-id">${agent.p50_latency_ms}ms</strong></td>
-          <td><span class="badge ${gradeClass}">${grade}</span></td>
+          <td class="tabular"><strong class="mono-id">${agent.p50_latency_ms}ms</strong></td>
+          <td>
+            <div style="display:flex; flex-direction:column; gap:0.25rem; align-items:flex-start;">
+              <span class="badge ${gradeClass}">${grade}</span>
+              ${circuitChip || '<span class="mono-meta">闭合正常</span>'}
+            </div>
+          </td>
         </tr>
       `;
     }).join('');
 
-    // Populate selector and fetch real historical call points
     const sel = document.getElementById('trust-chart-agent-select');
     if (sel) {
       const prev = sel.value || '__all__';
       sel.innerHTML = `<option value="__all__">全部智能体综合均值</option>` +
-        sorted.map(a => `<option value="${a.id}">${a.name} (${a.id})</option>`).join('');
+        sorted.map(a => `<option value="${this.escapeHtml(a.id)}">${this.escapeHtml(a.name)} (${this.escapeHtml(a.id)})</option>`).join('');
       if (Array.from(sel.options).some(o => o.value === prev)) {
         sel.value = prev;
       }
@@ -1852,15 +2036,15 @@ const app = {
       if (infoBox) {
         infoBox.style.display = 'flex';
         infoBox.innerHTML = `
-          <div><strong>✅ 已生成可调用 Partner Site B 演示节点：</strong> <code>${data.token}</code></div>
-          <div><strong>Manifest URL：</strong> <a href="${data.manifest_url}" target="_blank">${data.manifest_url}</a></div>
-          <div><strong>示例调用 Endpoint：</strong> <code>${data.sample_invoke_url}</code></div>
-          <div style="color:var(--text-muted);">已自动填入下方输入框，可直接点击“🌐 抓取并解析 Manifest”或“🔄 A+B 跨站联合比价”</div>
+          <div><strong class="inline-icon-heading">${ICON_SVG('check-circle')} 已生成可调用 Partner Site B 演示节点：</strong> <code>${this.escapeHtml(data.token)}</code></div>
+          <div><strong>Manifest URL：</strong> <a href="${this.escapeHtml(data.manifest_url)}" target="_blank">${this.escapeHtml(data.manifest_url)}</a></div>
+          <div><strong>示例调用 Endpoint：</strong> <code>${this.escapeHtml(data.sample_invoke_url)}</code></div>
+          <div style="color:var(--text-muted);">已自动填入下方输入框，可直接点击“抓取并解析 Manifest”或“A+B 跨站联合比价”</div>
         `;
       }
       await this.discoverExternalSite();
     } catch (err) {
-      alert(`生成演示端点失败: ${err.message}`);
+      this.showToast(`生成演示端点失败: ${err.message}`, 'error');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1874,11 +2058,11 @@ const app = {
 
     const url = urlInput.value.trim();
     if (!url) {
-      alert('请输入目标站点 URL');
+      this.showToast('请输入目标站点 URL', 'warn');
       return;
     }
 
-    container.innerHTML = '<div class="loading-spinner">正在联网检索目标站点的 Open Agentic Web Manifest...</div>';
+    container.innerHTML = `<div class="empty-state">${ICON_SVG('globe', 'empty-svg')}<p>正在检索目标站点的 Open Agentic Web Manifest...</p></div>`;
     document.getElementById('cross-site-invoke-output').style.display = 'none';
     document.getElementById('cross-site-compare-output').style.display = 'none';
 
@@ -1890,9 +2074,9 @@ const app = {
         if (btnCompare) btnCompare.disabled = true;
         container.innerHTML = `
           <div class="empty-state" style="background:#fef2f2; border:1px solid #fecaca; border-radius:var(--radius-md);">
-            <span class="empty-icon">❌</span>
+            ${ICON_SVG('x-circle', 'empty-svg')}
             <strong>抓取外部站点 Manifest 失败</strong>
-            <p style="color:#b91c1c; font-size:0.85rem; margin-top:0.4rem;">${data.error}</p>
+            <p style="color:#b91c1c; font-size:0.85rem; margin-top:0.4rem;">${this.escapeHtml(data.error)}</p>
           </div>
         `;
         return;
@@ -1901,29 +2085,29 @@ const app = {
       if (btnCompare) btnCompare.disabled = false;
 
       const sigBadge = data.signature_valid === true
-        ? '<span class="badge badge-success">🔐 Manifest 签名已验证</span>'
+        ? `<span class="badge badge-success">${ICON_SVG('lock')}Manifest 签名已验证</span>`
         : (data.signature_valid === false
-            ? '<span class="badge badge-danger">⚠️ Manifest 签名校验不匹配</span>'
-            : '<span class="badge badge-neutral">无签名字段</span>');
+            ? `<span class="badge badge-danger">${ICON_SVG('alert-triangle')}Manifest 签名校验不匹配</span>`
+            : `<span class="badge badge-neutral">无签名字段</span>`);
 
       const agentsList = (data.agents || []).map((a, idx) => `
         <div style="background:var(--bg-surface); border:1px solid var(--border-color); border-radius:var(--radius-md); padding:1rem; margin-bottom:0.75rem;">
           <div style="display:flex; justify-content:space-between; align-items:flex-start;">
             <div>
-              <strong style="font-size:1rem;">${a.name || a.id}</strong>
-              <span class="mono-id" style="margin-left:0.5rem;">${a.id}</span>
-              <span class="badge badge-neutral" style="margin-left:0.4rem;">来源: ${a.source_site || data.source_site || url}</span>
-              <p style="font-size:0.85rem; color:var(--text-muted); margin-top:0.3rem;">${a.description || '无详细描述'}</p>
+              <strong style="font-size:1rem;">${this.escapeHtml(a.name || a.id)}</strong>
+              <span class="mono-id" style="margin-left:0.5rem;">${this.escapeHtml(a.id)}</span>
+              <span class="badge badge-neutral" style="margin-left:0.4rem;">来源: ${this.escapeHtml(a.source_site || data.source_site || url)}</span>
+              <p style="font-size:0.85rem; color:var(--text-muted); margin-top:0.3rem;">${this.escapeHtml(a.description || '无详细描述')}</p>
             </div>
-            <span class="trust-badge ${this.getTrustBadgeClass(a.trust_score || 80)}">🛡️ ${a.trust_score || 80}</span>
+            <span class="trust-badge tabular ${this.getTrustBadgeClass(a.trust_score || 80)}">${ICON_SVG('shield')} ${this.escapeHtml(a.trust_score || 80)}</span>
           </div>
           <div style="margin-top:0.6rem; display:flex; flex-wrap:wrap; gap:0.35rem;">
-            ${(a.capabilities || []).map(c => `<span class="cap-badge">${c}</span>`).join('')}
+            ${(a.capabilities || []).map(c => `<span class="cap-badge">${this.escapeHtml(c)}</span>`).join('')}
           </div>
           <div style="margin-top:0.75rem; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem; border-top:1px solid #f1ede4; padding-top:0.5rem; font-size:0.8rem;">
-            <span class="mono-meta">调用端点: ${a.endpoint}</span>
-            <button class="btn btn-primary btn-sm" onclick="app.invokeDiscoveredAgent(${idx})">
-              ⚡ 跨站发起试调用
+            <span class="mono-meta">调用端点: ${this.escapeHtml(a.endpoint)}</span>
+            <button type="button" class="btn btn-primary btn-sm" onclick="app.invokeDiscoveredAgent(${idx})">
+              ${ICON_SVG('zap')} 跨站发起试调用
             </button>
           </div>
         </div>
@@ -1932,14 +2116,14 @@ const app = {
       container.innerHTML = `
         <div style="background:#ecfdf5; border:1px solid #a7f3d0; border-radius:var(--radius-md); padding:1.25rem; margin-bottom:1.25rem;">
           <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem;">
-            <h3 style="color:#065f46; font-size:1.1rem;">✅ 成功发现 Open Agentic Web 节点</h3>
+            <h3 class="inline-icon-heading" style="color:#065f46; font-size:1.05rem;">${ICON_SVG('check-circle')} 成功发现 Open Agentic Web 节点</h3>
             <div style="display:flex; gap:0.4rem; align-items:center;">
               ${sigBadge}
-              <span class="badge badge-success">网络规范: ${data.network} / v${data.version}</span>
+              <span class="badge badge-success">网络规范: ${this.escapeHtml(data.network)} / v${this.escapeHtml(data.version)}</span>
             </div>
           </div>
           <p style="font-size:0.85rem; color:#047857; margin-top:0.4rem;">
-            站点: <strong>${data.name}</strong> (来源: <code>${data.source_site || url}</code>) | 已检索到 <strong>${data.agents_count}</strong> 个可调用智能体门面
+            站点: <strong>${this.escapeHtml(data.name)}</strong> (来源: <code>${this.escapeHtml(data.source_site || url)}</code>) | 已检索到 <strong>${this.escapeHtml(data.agents_count)}</strong> 个可调用智能体门面
           </p>
         </div>
 
@@ -1947,7 +2131,7 @@ const app = {
       `;
     } catch (err) {
       if (btnCompare) btnCompare.disabled = true;
-      container.innerHTML = `<div class="empty-state">❌ 发现异常: ${err.message}</div>`;
+      container.innerHTML = `<div class="empty-state">${ICON_SVG('x-circle', 'empty-svg')}<p>发现异常: ${this.escapeHtml(err.message)}</p></div>`;
     }
   },
 
@@ -1967,7 +2151,7 @@ const app = {
     else if (cap === 'appointment.book') params = { service: '跨站品鉴预约', slot: '明日 15:00' };
 
     outBox.style.display = 'block';
-    outBox.innerHTML = `<div class="loading-spinner">正在跨站调用 ${ag.endpoint} ...</div>`;
+    outBox.innerHTML = `<div class="empty-state" style="padding:1.5rem;">正在跨站调用 ${this.escapeHtml(ag.endpoint)} ...</div>`;
 
     try {
       const res = await this.api('/api/cross-invoke', {
@@ -1986,15 +2170,15 @@ const app = {
           <div class="result-top-meta">
             <div>
               <span class="badge ${res.ok ? 'badge-success' : 'badge-warning'}">${res.ok ? '跨站调用成功' : '调用失败'}</span>
-              <span class="badge badge-neutral" style="margin-left:0.4rem;">来源站点: ${res.source_site}</span>
+              <span class="badge badge-neutral" style="margin-left:0.4rem;">来源站点: ${this.escapeHtml(res.source_site)}</span>
             </div>
-            <span class="mono-meta">${ag.id} (${cap}) · ${res.latency_ms}ms</span>
+            <span class="mono-meta tabular">${this.escapeHtml(ag.id)} (${this.escapeHtml(cap)}) · ${res.latency_ms}ms</span>
           </div>
-          <pre class="json-code">${JSON.stringify(res, null, 2)}</pre>
+          <pre class="json-code">${this.escapeHtml(JSON.stringify(res, null, 2))}</pre>
         </div>
       `;
     } catch (err) {
-      outBox.innerHTML = `<div class="risk-warning-banner">跨站调用失败: ${err.message}</div>`;
+      outBox.innerHTML = `<div class="risk-warning-banner">跨站调用失败: ${this.escapeHtml(err.message)}</div>`;
     }
   },
 
@@ -2007,7 +2191,7 @@ const app = {
     const localQuoteAgents = this.state.agents.filter(a => (a.capabilities || []).includes('price.quote')).slice(0, 2);
 
     outBox.style.display = 'block';
-    outBox.innerHTML = `<div class="loading-spinner">正在发起 Site A + Site B 跨站并行比价 (龙井 250g x2)...</div>`;
+    outBox.innerHTML = `<div class="empty-state" style="padding:1.5rem;">正在发起 Site A + Site B 跨站并行比价 (龙井 250g &times;2)...</div>`;
 
     const queryParams = { item: '龙井 250g', quantity: 2 };
     const tasks = [
@@ -2035,43 +2219,50 @@ const app = {
       const results = await Promise.all(tasks);
       const validQuotes = results
         .filter(r => r.ok && r.result && typeof r.result.total === 'number')
-        .map(r => ({
-          merchant: r.result.merchant || r.agent_id,
-          agent_id: r.agent_id,
-          source_site: r.source_site || r.result.source_site || 'external',
-          unit_price: r.result.unit_price,
-          total: r.result.total,
-          latency_ms: r.latency_ms
-        }))
-        .sort((a, b) => a.total - b.total);
+        .map(r => {
+          const ship = typeof r.result.shipping_fee === 'number'
+            ? r.result.shipping_fee
+            : (r.result.total >= 99 ? 0 : 8);
+          return {
+            merchant: r.result.merchant || r.agent_id,
+            agent_id: r.agent_id,
+            source_site: r.source_site || r.result.source_site || 'external',
+            unit_price: r.result.unit_price,
+            shipping_fee: ship,
+            landed_total: r.result.landed_total ?? (r.result.total + ship),
+            latency_ms: r.latency_ms
+          };
+        })
+        .sort((a, b) => a.landed_total - b.landed_total);
 
       const best = validQuotes[0];
       const rows = validQuotes.map((q, idx) => `
         <tr class="${idx === 0 ? 'best-row' : ''}">
-          <td><strong>${q.merchant}</strong><br><span class="mono-meta">${q.agent_id}</span></td>
-          <td><span class="badge ${q.source_site.startsWith('Site B') ? 'badge-warning' : 'badge-success'}">${q.source_site}</span></td>
-          <td>¥${q.unit_price}</td>
-          <td><strong>¥${q.total}</strong></td>
-          <td>${q.latency_ms}ms</td>
+          <td><strong>${this.escapeHtml(q.merchant)}</strong><br><span class="mono-meta">${this.escapeHtml(q.agent_id)}</span></td>
+          <td><span class="badge ${q.source_site.startsWith('Site B') ? 'badge-warning' : 'badge-success'}">${this.escapeHtml(q.source_site)}</span></td>
+          <td class="tabular">¥${q.unit_price}</td>
+          <td class="tabular">${q.shipping_fee === 0 ? '包邮' : `+¥${q.shipping_fee}`}</td>
+          <td class="tabular"><strong>¥${q.landed_total}</strong></td>
+          <td class="tabular">${q.latency_ms}ms</td>
         </tr>
       `).join('');
 
       outBox.innerHTML = `
         <div class="panel-card" style="background:#f8f6f0;">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
-            <strong>🔄 A 站 + B 站跨站联合比价结果（商品：龙井 250g × 2）</strong>
-            ${best ? `<span class="badge badge-success">最低价 ¥${best.total} 来自 ${best.source_site}</span>` : ''}
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+            <strong class="inline-icon-heading">${ICON_SVG('refresh')} A 站 + B 站跨站联合比价结果（商品：龙井 250g &times; 2）</strong>
+            ${best ? `<span class="badge badge-success tabular">最低到手价 ¥${best.landed_total} 来自 ${this.escapeHtml(best.source_site)}</span>` : ''}
           </div>
           <table class="quote-table">
             <thead>
-              <tr><th>商家智能体</th><th>来源站点</th><th>单价</th><th>总价</th><th>耗时</th></tr>
+              <tr><th>商家智能体</th><th>来源站点</th><th>单价</th><th>运费</th><th>到手价</th><th>耗时</th></tr>
             </thead>
-            <tbody>${rows || '<tr><td colspan="5">未获取到有效跨站报价</td></tr>'}</tbody>
+            <tbody>${rows || '<tr><td colspan="6">未获取到有效跨站报价</td></tr>'}</tbody>
           </table>
         </div>
       `;
     } catch (err) {
-      outBox.innerHTML = `<div class="risk-warning-banner">跨站比价失败: ${err.message}</div>`;
+      outBox.innerHTML = `<div class="risk-warning-banner">跨站比价失败: ${this.escapeHtml(err.message)}</div>`;
     }
   },
 
@@ -2091,7 +2282,7 @@ const app = {
     if (elModel) elModel.value = model;
 
     if (elMode) {
-      elMode.innerText = key ? `BYO (${model})` : '本地规则引擎';
+      elMode.innerText = key ? `BYO (${model})` : '本地规则';
     }
   },
 
@@ -2123,7 +2314,7 @@ const app = {
     if (elKey) elKey.value = '';
 
     this.loadLLMSettings();
-    alert('已清除浏览器本地的大模型 API Key');
+    this.showToast('已清除浏览器本地的大模型 API Key');
   },
 
   async exportManifestDownload() {
@@ -2139,7 +2330,7 @@ const app = {
       a.remove();
       URL.revokeObjectURL(url);
     } catch (err) {
-      alert(`导出 Manifest 失败: ${err.message}`);
+      this.showToast(`导出 Manifest 失败: ${err.message}`, 'error');
     }
   },
 
@@ -2156,7 +2347,7 @@ const app = {
       await this.api('/api/reset', { method: 'POST' });
       await this.fetchAgents();
       this.switchTab('market');
-      this.showToast('演示数据库已重置为干净种子数据！');
+      this.showToast('演示数据库已重置为干净种子数据');
     } catch (err) {
       this.showToast(`重置失败: ${err.message}`, 'error');
     }

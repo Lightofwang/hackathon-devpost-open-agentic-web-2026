@@ -1,12 +1,15 @@
 """Main FastAPI application for AgentBazaar."""
 
+import html
+import json
 import os
+import re
 import secrets
 from typing import Any, Dict, Optional
 import urllib.parse
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.engine import execute_agent_capability, run_orchestration
@@ -433,13 +436,88 @@ def reset_demo_data():
     return {"ok": True, "message": "Demo agents and statistics reset to seed data."}
 
 
-# Serve root index.html
+def _agent_icon_name(agent_id: str) -> str:
+    if "tea" in agent_id:
+        return "leaf"
+    if "flower" in agent_id:
+        return "flower"
+    if "book" in agent_id:
+        return "book"
+    if "repair" in agent_id:
+        return "wrench"
+    if "cafe" in agent_id:
+        return "coffee"
+    if "stationery" in agent_id:
+        return "pen-tool"
+    return "store"
+
+
+def _render_ssr_agent_cards(agents: list) -> str:
+    cards = []
+    for a in agents:
+        icon_name = _agent_icon_name(a.id)
+        trust_cls = "trust-high" if a.trust_score >= 80 else ("trust-mid" if a.trust_score >= 50 else "trust-low")
+        sr = round((a.calls_ok / a.calls_total) * 100) if a.calls_total > 0 else 100
+        caps = "".join(f'<span class="cap-badge">{html.escape(c)}</span>' for c in a.capabilities)
+        status_badge = ""
+        if a.circuit_state == "open":
+            status_badge = '<span class="badge badge-danger"><svg class="icon-svg" aria-hidden="true"><use href="#icon-shield-alert"/></svg>熔断隔离</span>'
+        elif a.circuit_state == "half_open":
+            status_badge = '<span class="badge badge-warning"><svg class="icon-svg" aria-hidden="true"><use href="#icon-refresh"/></svg>半开探测</span>'
+        elif a.trust_breakdown.verifiable < 15:
+            status_badge = '<span class="badge badge-warning"><svg class="icon-svg" aria-hidden="true"><use href="#icon-alert-triangle"/></svg>未验真</span>'
+        aid = html.escape(a.id)
+        cards.append(
+            f'<div class="agent-card" role="button" tabindex="0" onclick="app.openAgentDetail(\'{aid}\')" '
+            f'onkeydown="if(event.key===\'Enter\'||event.key===\' \'){{event.preventDefault();app.openAgentDetail(\'{aid}\');}}">'
+            f'<div><div class="agent-card-top"><div class="agent-card-title">'
+            f'<span class="agent-avatar-box"><svg class="icon-svg" aria-hidden="true"><use href="#icon-{icon_name}"/></svg></span>'
+            f'<div><h3>{html.escape(a.name)}</h3><span class="mono-id">{aid}</span></div></div>'
+            f'<div style="display:flex; flex-direction:column; align-items:flex-end; gap:0.25rem;">'
+            f'<span class="trust-badge tabular {trust_cls}"><svg class="icon-svg" aria-hidden="true"><use href="#icon-shield"/></svg> {a.trust_score} 分</span>'
+            f'{status_badge}</div></div>'
+            f'<p class="agent-desc">{html.escape(a.description)}</p>'
+            f'<div class="caps-row">{caps}</div></div>'
+            f'<div class="agent-card-bottom tabular">'
+            f'<span>成功率: <strong>{sr}%</strong> ({a.calls_ok}/{a.calls_total})</span>'
+            f'<span>p50: <strong>{a.p50_latency_ms}ms</strong></span>'
+            f'<span>{html.escape(a.price_range)}</span></div></div>'
+        )
+    return "\n".join(cards)
+
+
+# Serve root index.html with initial server-side hydration for instant first paint
 @app.get("/")
 @app.head("/", include_in_schema=False)
 def serve_index():
     index_file = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_file):
-        return FileResponse(index_file, media_type="text/html")
+        with open(index_file, encoding="utf-8") as f:
+            page = f.read()
+        agents = registry.list_agents(sort="trust_score")
+        total = len(agents)
+        avg_trust = round(sum(a.trust_score for a in agents) / total) if total else 0
+        verified_cnt = sum(1 for a in agents if a.trust_breakdown.verifiable >= 15)
+        open_cnt = sum(1 for a in agents if a.circuit_state == "open")
+
+        page = page.replace('id="stat-agent-count" class="tabular">6<', f'id="stat-agent-count" class="tabular">{total}<')
+        page = page.replace('id="stat-verified-count" class="tabular">6/6<', f'id="stat-verified-count" class="tabular">{verified_cnt}/{total}<')
+        page = page.replace('id="stat-avg-trust" class="tabular">97<', f'id="stat-avg-trust" class="tabular">{avg_trust}<')
+        page = page.replace('id="stat-open-circuits" class="tabular">0<', f'id="stat-open-circuits" class="tabular">{open_cnt}<')
+
+        cards_html = _render_ssr_agent_cards(agents)
+        page = re.sub(
+            r"<!--SSR_INITIAL_AGENTS_CARDS-->.*?<!--/SSR_INITIAL_AGENTS_CARDS-->",
+            cards_html,
+            page,
+            flags=re.DOTALL,
+        )
+        serialized = json.dumps([_serialize_agent(a) for a in agents], ensure_ascii=False).replace("</", "<\\/")
+        page = page.replace(
+            "<!--SSR_INITIAL_AGENTS_JSON-->",
+            f'<script id="initial-agents-data" type="application/json">{serialized}</script>',
+        )
+        return HTMLResponse(content=page)
     return {"message": "AgentBazaar is running. Please add static/index.html"}
 
 

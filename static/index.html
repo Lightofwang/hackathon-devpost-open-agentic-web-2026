@@ -5,45 +5,244 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AgentBazaar — 开放智能体集市与信任注册表</title>
   <link rel="stylesheet" href="/static/styles.css">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏛️</text></svg>">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231e4d3a'/%3E%3Cpath d='M7 13l9-5 9 5M9 14v9M16 14v9M23 14v9M7 23h18' stroke='%23fdfbf7' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
 </head>
 <body>
+
+  <!-- Consistent Inline SVG Icon Sprite (stroke style, zero emojis) -->
+  <svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true" style="display:none;">
+    <defs>
+      <symbol id="icon-brand" viewBox="0 0 24 24">
+        <path d="M3 10l9-6 9 6" />
+        <path d="M5 10v9M10 10v9M14 10v9M19 10v9" />
+        <path d="M3 19h18" />
+      </symbol>
+      <symbol id="icon-store" viewBox="0 0 24 24">
+        <path d="M3 9l1.5-5h15L21 9" />
+        <path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0" />
+        <path d="M5 12v8h14v-8" />
+        <path d="M9 20v-4h6v4" />
+      </symbol>
+      <symbol id="icon-zap" viewBox="0 0 24 24">
+        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+      </symbol>
+      <symbol id="icon-shield" viewBox="0 0 24 24">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        <path d="M9 12l2 2 4-4" />
+      </symbol>
+      <symbol id="icon-shield-alert" viewBox="0 0 24 24">
+        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+        <path d="M12 8v4M12 16h.01" />
+      </symbol>
+      <symbol id="icon-globe" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M3 12h18" />
+        <path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+      </symbol>
+      <symbol id="icon-settings" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      </symbol>
+      <symbol id="icon-file-text" viewBox="0 0 24 24">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+        <polyline points="14 2 14 8 20 8" />
+        <line x1="8" y1="13" x2="16" y2="13" />
+        <line x1="8" y1="17" x2="13" y2="17" />
+      </symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24">
+        <line x1="12" y1="5" x2="12" y2="19" />
+        <line x1="5" y1="12" x2="19" y2="12" />
+      </symbol>
+      <symbol id="icon-search" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="7" />
+        <line x1="20" y1="20" x2="16.2" y2="16.2" />
+      </symbol>
+      <symbol id="icon-tag" viewBox="0 0 24 24">
+        <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" />
+        <circle cx="7" cy="7" r="1.2" />
+      </symbol>
+      <symbol id="icon-package" viewBox="0 0 24 24">
+        <path d="M12 2l9 5v10l-9 5-9-5V7l9-5z" />
+        <path d="M3 7l9 5 9-5M12 12v10" />
+      </symbol>
+      <symbol id="icon-truck" viewBox="0 0 24 24">
+        <rect x="1" y="4" width="14" height="12" rx="1" />
+        <path d="M15 8h4l3 4v4h-7V8z" />
+        <circle cx="5.5" cy="18.5" r="2" />
+        <circle cx="18.5" cy="18.5" r="2" />
+      </symbol>
+      <symbol id="icon-calendar" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="17" rx="2" />
+        <line x1="16" y1="2" x2="16" y2="6" />
+        <line x1="8" y1="2" x2="8" y2="6" />
+        <line x1="3" y1="10" x2="21" y2="10" />
+      </symbol>
+      <symbol id="icon-clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <polyline points="12 7 12 12 15.5 14" />
+      </symbol>
+      <symbol id="icon-target" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <circle cx="12" cy="12" r="5" />
+        <circle cx="12" cy="12" r="1.2" />
+      </symbol>
+      <symbol id="icon-play" viewBox="0 0 24 24">
+        <polygon points="6 4 20 12 6 20 6 4" />
+      </symbol>
+      <symbol id="icon-pause" viewBox="0 0 24 24">
+        <rect x="6" y="4" width="4" height="16" rx="1" />
+        <rect x="14" y="4" width="4" height="16" rx="1" />
+      </symbol>
+      <symbol id="icon-skip-forward" viewBox="0 0 24 24">
+        <polygon points="5 4 15 12 5 20 5 4" />
+        <line x1="19" y1="5" x2="19" y2="19" />
+      </symbol>
+      <symbol id="icon-sliders" viewBox="0 0 24 24">
+        <line x1="4" y1="21" x2="4" y2="14" />
+        <line x1="4" y1="10" x2="4" y2="3" />
+        <line x1="12" y1="21" x2="12" y2="12" />
+        <line x1="12" y1="8" x2="12" y2="3" />
+        <line x1="20" y1="21" x2="20" y2="16" />
+        <line x1="20" y1="12" x2="20" y2="3" />
+        <line x1="1" y1="14" x2="7" y2="14" />
+        <line x1="9" y1="8" x2="15" y2="8" />
+        <line x1="17" y1="16" x2="23" y2="16" />
+      </symbol>
+      <symbol id="icon-lock" viewBox="0 0 24 24">
+        <rect x="4" y="11" width="16" height="10" rx="2" />
+        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+      </symbol>
+      <symbol id="icon-trending-up" viewBox="0 0 24 24">
+        <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
+        <polyline points="16 7 22 7 22 13" />
+      </symbol>
+      <symbol id="icon-activity" viewBox="0 0 24 24">
+        <polyline points="22 12 18 12 15 20 9 4 6 12 2 12" />
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <polyline points="23 4 23 10 17 10" />
+        <polyline points="1 20 1 14 7 14" />
+        <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+      </symbol>
+      <symbol id="icon-cpu" viewBox="0 0 24 24">
+        <rect x="6" y="6" width="12" height="12" rx="2" />
+        <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+      </symbol>
+      <symbol id="icon-check-circle" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M8.5 12.5l2.5 2.5 4.5-5" />
+      </symbol>
+      <symbol id="icon-x-circle" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M9 9l6 6M15 9l-6 6" />
+      </symbol>
+      <symbol id="icon-alert-triangle" viewBox="0 0 24 24">
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+        <line x1="12" y1="9" x2="12" y2="13" />
+        <line x1="12" y1="17" x2="12.01" y2="17" />
+      </symbol>
+      <symbol id="icon-compass" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <polygon points="16 8 14 14 8 16 10 10 16 8" />
+      </symbol>
+      <symbol id="icon-bar-chart" viewBox="0 0 24 24">
+        <line x1="6" y1="20" x2="6" y2="12" />
+        <line x1="12" y1="20" x2="12" y2="6" />
+        <line x1="18" y1="20" x2="18" y2="15" />
+      </symbol>
+      <symbol id="icon-award" viewBox="0 0 24 24">
+        <circle cx="12" cy="8" r="5" />
+        <path d="M8.5 13L7 22l5-3 5 3-1.5-9" />
+      </symbol>
+      <symbol id="icon-flask" viewBox="0 0 24 24">
+        <path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3" />
+        <path d="M7.5 15h9" />
+      </symbol>
+      <symbol id="icon-scale" viewBox="0 0 24 24">
+        <line x1="12" y1="3" x2="12" y2="21" />
+        <path d="M5 7h14M6 21h12" />
+        <path d="M3 13l3-6 3 6a3 3 0 0 1-6 0zM15 13l3-6 3 6a3 3 0 0 1-6 0z" />
+      </symbol>
+      <symbol id="icon-message-square" viewBox="0 0 24 24">
+        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      </symbol>
+      <symbol id="icon-ticket" viewBox="0 0 24 24">
+        <path d="M3 9a2 2 0 0 0 0 6v3a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-3a2 2 0 0 0 0-6V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v3z" />
+        <line x1="13" y1="5" x2="13" y2="19" stroke-dasharray="2 2" />
+      </symbol>
+      <symbol id="icon-layers" viewBox="0 0 24 24">
+        <polygon points="12 2 2 7 12 12 22 7 12 2" />
+        <polyline points="2 12 12 17 22 12" />
+        <polyline points="2 17 12 22 22 17" />
+      </symbol>
+      <symbol id="icon-leaf" viewBox="0 0 24 24">
+        <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10z" />
+        <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+      </symbol>
+      <symbol id="icon-flower" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="2.5" />
+        <path d="M12 4a3 3 0 0 1 3 3 3 3 0 0 1 4 3 3 3 0 0 1-1 4 3 3 0 0 1-3 5 3 3 0 0 1-6 0 3 3 0 0 1-3-5 3 3 0 0 1-1-4 3 3 0 0 1 4-3 3 3 0 0 1 3-3z" />
+      </symbol>
+      <symbol id="icon-book" viewBox="0 0 24 24">
+        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+      </symbol>
+      <symbol id="icon-wrench" viewBox="0 0 24 24">
+        <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+      </symbol>
+      <symbol id="icon-coffee" viewBox="0 0 24 24">
+        <path d="M17 8h1a4 4 0 0 1 0 8h-1" />
+        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V8z" />
+        <line x1="6" y1="2" x2="6" y2="5" />
+        <line x1="10" y1="2" x2="10" y2="5" />
+        <line x1="14" y1="2" x2="14" y2="5" />
+      </symbol>
+      <symbol id="icon-pen-tool" viewBox="0 0 24 24">
+        <path d="M12 19l7-7 3 3-7 7-3-3z" />
+        <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+        <path d="M2 2l7.586 7.586" />
+        <circle cx="11" cy="11" r="2" />
+      </symbol>
+    </defs>
+  </svg>
 
   <!-- Top Navigation Bar -->
   <header class="top-nav">
     <div class="nav-container">
-      <div class="brand" onclick="app.switchTab('market')">
-        <span class="brand-logo">🏛️</span>
-        <div class="brand-text">
+      <button type="button" class="brand" onclick="app.switchTab('market')">
+        <span class="brand-logo" aria-hidden="true">
+          <svg class="icon-svg icon-brand-svg"><use href="#icon-brand"/></svg>
+        </span>
+        <span class="brand-text">
           <span class="brand-name">AgentBazaar</span>
-          <span class="brand-tagline">Open Agentic Web 集市 & 信任注册表</span>
-        </div>
-      </div>
+          <span class="brand-tagline">Open Agentic Web 集市 &amp; 信任注册表</span>
+        </span>
+      </button>
 
-      <nav class="nav-links">
-        <button class="nav-item active" data-tab="market" onclick="app.switchTab('market')">
-          <span class="nav-icon">🏪</span> 智能体集市
+      <nav class="nav-links" aria-label="主导航">
+        <button type="button" class="nav-item active" data-tab="market" onclick="app.switchTab('market')">
+          <svg class="icon-svg nav-icon"><use href="#icon-store"/></svg> 智能体集市
         </button>
-        <button class="nav-item" data-tab="playground" onclick="app.switchTab('playground')">
-          <span class="nav-icon">⚡</span> 协同演示台
+        <button type="button" class="nav-item" data-tab="playground" onclick="app.switchTab('playground')">
+          <svg class="icon-svg nav-icon"><use href="#icon-zap"/></svg> 协同演示台
         </button>
-        <button class="nav-item" data-tab="trust" onclick="app.switchTab('trust')">
-          <span class="nav-icon">🛡️</span> 信任榜单
+        <button type="button" class="nav-item" data-tab="trust" onclick="app.switchTab('trust')">
+          <svg class="icon-svg nav-icon"><use href="#icon-shield"/></svg> 信任榜单
         </button>
-        <button class="nav-item" data-tab="cross-site" onclick="app.switchTab('cross-site')">
-          <span class="nav-icon">🌐</span> 跨站互联
+        <button type="button" class="nav-item" data-tab="cross-site" onclick="app.switchTab('cross-site')">
+          <svg class="icon-svg nav-icon"><use href="#icon-globe"/></svg> 跨站互联
         </button>
-        <button class="nav-item" data-tab="settings" onclick="app.switchTab('settings')">
-          <span class="nav-icon">⚙️</span> 系统设置
+        <button type="button" class="nav-item" data-tab="settings" onclick="app.switchTab('settings')">
+          <svg class="icon-svg nav-icon"><use href="#icon-settings"/></svg> 系统设置
         </button>
       </nav>
 
       <div class="nav-actions">
-        <button class="btn btn-outline btn-sm" onclick="app.openExportManifest()">
-          <span>📄</span> Manifest
+        <button type="button" class="btn btn-outline btn-sm" onclick="app.openExportManifest()">
+          <svg class="icon-svg"><use href="#icon-file-text"/></svg> Manifest
         </button>
-        <button class="btn btn-primary btn-sm" onclick="app.openRegisterModal()">
-          <span>+</span> 发布智能体门面
+        <button type="button" class="btn btn-primary btn-sm" onclick="app.openRegisterModal()">
+          <svg class="icon-svg"><use href="#icon-plus"/></svg> 发布智能体门面
         </button>
       </div>
     </div>
@@ -57,23 +256,27 @@
       <div class="section-hero">
         <div class="hero-content">
           <h1>让每个小商家都拥有被 AI 发现的“智能体门面”</h1>
-          <p>基于 Open Agentic Web 开放规范，免复杂架构发布机器可读能力清单（<code>agent-network.json</code>），通过分布式信任度量让多智能体网络无障碍调用。</p>
+          <p>基于 Open Agentic Web 开放规范，免复杂架构发布机器可读能力清单（<code>agent-network.json</code>），通过分布式信任度量与熔断恢复机制让多智能体网络无障碍调用。</p>
           <div class="hero-stats">
             <div class="stat-pill">
               <span class="stat-label">注册智能体</span>
-              <strong id="stat-agent-count">6</strong>
+              <strong id="stat-agent-count" class="tabular">6</strong>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">已验真节点</span>
+              <strong id="stat-verified-count" class="tabular">6/6</strong>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">平均信任分</span>
+              <strong id="stat-avg-trust" class="tabular">97</strong>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">熔断隔离</span>
+              <strong id="stat-open-circuits" class="tabular">0</strong>
             </div>
             <div class="stat-pill">
               <span class="stat-label">网络协议</span>
               <strong>Open Agentic Web v0.1</strong>
-            </div>
-            <div class="stat-pill">
-              <span class="stat-label">平均信任分</span>
-              <strong id="stat-avg-trust">87</strong>
-            </div>
-            <div class="stat-pill">
-              <span class="stat-label">运行架构</span>
-              <strong>零付费本地引擎 + BYO LLM</strong>
             </div>
           </div>
         </div>
@@ -83,9 +286,9 @@
       <div class="market-layout">
         <aside class="market-sidebar">
           <div>
-            <div class="sidebar-block-title">关键词检索</div>
+            <label for="market-search-input" class="sidebar-block-title">关键词检索</label>
             <div class="search-box">
-              <span class="search-icon">🔍</span>
+              <svg class="icon-svg search-icon"><use href="#icon-search"/></svg>
               <input type="text" id="market-search-input" placeholder="商家名称、商品、能力..." oninput="app.onSearchInput(this.value)">
             </div>
           </div>
@@ -93,29 +296,43 @@
           <div>
             <div class="sidebar-block-title">按能力筛选</div>
             <div class="capability-filters" id="capability-pills">
-              <button class="filter-pill active" onclick="app.filterByCapability('')">全部能力</button>
-              <button class="filter-pill" onclick="app.filterByCapability('price.quote')">💰 报价 (price.quote)</button>
-              <button class="filter-pill" onclick="app.filterByCapability('stock.check')">📦 库存 (stock.check)</button>
-              <button class="filter-pill" onclick="app.filterByCapability('order.status')">🚚 订单 (order.status)</button>
-              <button class="filter-pill" onclick="app.filterByCapability('appointment.book')">📅 预约 (appointment.book)</button>
+              <button type="button" class="filter-pill active" onclick="app.filterByCapability('')">
+                <svg class="icon-svg"><use href="#icon-layers"/></svg> 全部能力
+              </button>
+              <button type="button" class="filter-pill" onclick="app.filterByCapability('price.quote')">
+                <svg class="icon-svg"><use href="#icon-tag"/></svg> 报价 (price.quote)
+              </button>
+              <button type="button" class="filter-pill" onclick="app.filterByCapability('stock.check')">
+                <svg class="icon-svg"><use href="#icon-package"/></svg> 库存 (stock.check)
+              </button>
+              <button type="button" class="filter-pill" onclick="app.filterByCapability('order.status')">
+                <svg class="icon-svg"><use href="#icon-truck"/></svg> 订单 (order.status)
+              </button>
+              <button type="button" class="filter-pill" onclick="app.filterByCapability('appointment.book')">
+                <svg class="icon-svg"><use href="#icon-calendar"/></svg> 预约 (appointment.book)
+              </button>
             </div>
           </div>
 
           <div>
-            <div class="sidebar-block-title">排序方式</div>
+            <label for="market-sort-select" class="sidebar-block-title">排序方式</label>
             <select id="market-sort-select" class="form-input" onchange="app.onSortChange(this.value)">
-              <option value="trust_score">🛡️ 信任分由高到低</option>
-              <option value="latency">⚡ p50 延迟由低到高</option>
-              <option value="calls">📊 调用次数由高到低</option>
-              <option value="trust_asc">⚠️ 信任分由低到高（风控检查）</option>
+              <option value="trust_score">信任分由高到低</option>
+              <option value="latency">p50 延迟由低到高</option>
+              <option value="calls">调用次数由高到低</option>
+              <option value="trust_asc">信任分由低到高（风控检查）</option>
             </select>
           </div>
         </aside>
 
         <!-- Agent Cards Grid -->
         <div class="agent-grid" id="agents-container">
-          <!-- Rendered dynamically -->
-          <div class="loading-spinner">正在加载智能体清单...</div>
+          <!--SSR_INITIAL_AGENTS_CARDS-->
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <!--/SSR_INITIAL_AGENTS_CARDS-->
         </div>
       </div>
     </section>
@@ -125,17 +342,17 @@
       <div class="section-header">
         <div>
           <h2>多智能体协作演示台 (Agent Runtime)</h2>
-          <p class="subtitle">在浏览器中直观体验跨商家智能体实时协作：意图理解 ➔ 动态发现 ➔ 信任校验 ➔ 并行调用 ➔ 决策汇总。</p>
+          <p class="subtitle">在浏览器中直观体验跨商家智能体实时协作：意图理解 &rarr; 动态发现 &rarr; 信任与熔断校验 &rarr; 并行调用 &rarr; 到手价与决策汇总。</p>
         </div>
         <div class="scenario-tabs" id="scenario-selector">
-          <button class="scenario-btn active" onclick="app.selectScenario('compare-price')">
-            <span>🏷️</span> 多商家比价
+          <button type="button" class="scenario-btn active" onclick="app.selectScenario('compare-price')">
+            <svg class="icon-svg"><use href="#icon-tag"/></svg> 多商家比价
           </button>
-          <button class="scenario-btn" onclick="app.selectScenario('track-order')">
-            <span>🚚</span> 跨店订单追踪
+          <button type="button" class="scenario-btn" onclick="app.selectScenario('track-order')">
+            <svg class="icon-svg"><use href="#icon-truck"/></svg> 跨店订单追踪
           </button>
-          <button class="scenario-btn" onclick="app.selectScenario('book-appointment')">
-            <span>📅</span> 端到端服务预约
+          <button type="button" class="scenario-btn" onclick="app.selectScenario('book-appointment')">
+            <svg class="icon-svg"><use href="#icon-calendar"/></svg> 端到端服务预约
           </button>
         </div>
       </div>
@@ -145,11 +362,11 @@
         <div class="play-col input-panel">
           <div class="panel-card">
             <h3 class="panel-title">
-              <span class="icon">📝</span> 场景输入与 Manifest 来源
+              <svg class="icon-svg title-icon"><use href="#icon-file-text"/></svg> 场景输入与 Manifest 来源
             </h3>
 
             <div class="form-group">
-              <label>Manifest 发现地址 (本地或外部站点 URL)</label>
+              <label for="play-manifest-url">Manifest 发现地址 (本地或外部站点 URL)</label>
               <div class="manifest-source-row">
                 <input type="text" id="play-manifest-url" class="form-input" value="/.well-known/agent-network.json" placeholder="/.well-known/agent-network.json 或外部站点 URL">
                 <button type="button" class="btn btn-outline btn-sm" onclick="app.resetPlayManifestUrl()">本站</button>
@@ -157,12 +374,12 @@
             </div>
 
             <div class="nl-intent-box">
-              <label style="font-size:0.825rem; font-weight:600; display:block; margin-bottom:0.35rem;">
+              <label for="play-nl-input" style="font-size:0.825rem; font-weight:600; display:block; margin-bottom:0.35rem;">
                 自然语言指令（可选，配置 BYO LLM 后由大模型理解并生成回复）
               </label>
-              <input type="text" id="play-nl-input" class="form-input" placeholder="例：帮我比价 2 份西湖龙井 250g，找最便宜的商家">
+              <input type="text" id="play-nl-input" class="form-input" placeholder="例：帮我比价 2 份西湖龙井 250g，找到手价最低的商家">
             </div>
-            
+
             <div id="scenario-form-container">
               <!-- Rendered depending on scenario -->
             </div>
@@ -173,27 +390,27 @@
             </div>
 
             <div class="runtime-controls">
-              <button class="btn btn-primary btn-block" id="btn-run-start" onclick="app.startRun()">
-                <span>▶</span> 开始智能体协作
+              <button type="button" class="btn btn-primary btn-block" id="btn-run-start" onclick="app.startRun()">
+                <svg class="icon-svg"><use href="#icon-play"/></svg> 开始智能体协作
               </button>
               <div class="btn-group-row">
-                <button class="btn btn-secondary" id="btn-run-pause" onclick="app.togglePause()" disabled>
-                  <span id="pause-icon">⏸</span> <span id="pause-text">暂停</span>
+                <button type="button" class="btn btn-secondary" id="btn-run-pause" onclick="app.togglePause()" disabled>
+                  <svg class="icon-svg" id="pause-icon-svg"><use href="#icon-pause"/></svg> <span id="pause-text">暂停</span>
                 </button>
-                <button class="btn btn-secondary" id="btn-run-step" onclick="app.stepNext()" disabled>
-                  <span>⏭</span> 单步执行
+                <button type="button" class="btn btn-secondary" id="btn-run-step" onclick="app.stepNext()" disabled>
+                  <svg class="icon-svg"><use href="#icon-skip-forward"/></svg> 单步
                 </button>
-                <button class="btn btn-outline" id="btn-run-takeover" onclick="app.takeoverRun()" disabled>
-                  <span>🕹️</span> 人类接管
+                <button type="button" class="btn btn-outline" id="btn-run-takeover" onclick="app.takeoverRun()" disabled>
+                  <svg class="icon-svg"><use href="#icon-sliders"/></svg> 接管
                 </button>
               </div>
             </div>
 
             <!-- Inline Human Takeover Intervention Panel -->
             <div class="takeover-panel" id="takeover-panel" style="display:none;">
-              <h4>🕹️ 人类接管控制台（修改当前参数 / 选择参与节点）</h4>
+              <h4><svg class="icon-svg"><use href="#icon-sliders"/></svg> 人类接管控制台（修改参数 / 选择参与节点）</h4>
               <div class="form-group">
-                <label>覆盖调用参数 (JSON)</label>
+                <label for="takeover-params-input">覆盖调用参数 (JSON)</label>
                 <input type="text" id="takeover-params-input" class="form-input">
               </div>
               <div class="form-group">
@@ -201,7 +418,7 @@
                 <div class="takeover-agent-list" id="takeover-agent-list"></div>
               </div>
               <div class="form-group">
-                <label>人工批注 / 接管说明</label>
+                <label for="takeover-note-input">人工批注 / 接管说明</label>
                 <input type="text" id="takeover-note-input" class="form-input" placeholder="例：已人工核验参数并跳过低信任节点">
               </div>
               <div class="form-actions-inline">
@@ -221,15 +438,15 @@
             <h4 class="small-title">协作流程统计</h4>
             <div class="metrics-grid">
               <div class="metric-cell">
-                <span class="m-val" id="metric-step-count">0</span>
+                <span class="m-val tabular" id="metric-step-count">0</span>
                 <span class="m-lbl">协作步骤</span>
               </div>
               <div class="metric-cell">
-                <span class="m-val" id="metric-agents-involved">0</span>
+                <span class="m-val tabular" id="metric-agents-involved">0</span>
                 <span class="m-lbl">协同商家</span>
               </div>
               <div class="metric-cell">
-                <span class="m-val" id="metric-total-latency">0ms</span>
+                <span class="m-val tabular" id="metric-total-latency">0ms</span>
                 <span class="m-lbl">累计耗时</span>
               </div>
               <div class="metric-cell">
@@ -244,14 +461,14 @@
         <div class="play-col timeline-panel">
           <div class="panel-card timeline-card">
             <div class="timeline-header">
-              <h3 class="panel-title">
-                <span class="icon">⏱️</span> 协作时间线 (Execution Timeline)
+              <h3 class="panel-title" style="margin-bottom:0;">
+                <svg class="icon-svg title-icon"><use href="#icon-clock"/></svg> 协作时间线 (Execution Timeline)
               </h3>
-              <span class="badge badge-neutral" id="timeline-counter">0 步</span>
+              <span class="badge badge-neutral tabular" id="timeline-counter">0 步</span>
             </div>
             <div class="timeline-container" id="timeline-list">
               <div class="empty-state">
-                <span class="empty-icon">🧭</span>
+                <svg class="icon-svg empty-svg"><use href="#icon-compass"/></svg>
                 <p>点击“开始智能体协作”运行选定场景</p>
                 <small>智能体间的发现、校验与响应过程将逐条以卡片形式实时追加</small>
               </div>
@@ -263,17 +480,17 @@
         <div class="play-col result-panel">
           <div class="panel-card">
             <div class="result-header">
-              <h3 class="panel-title">
-                <span class="icon">🎯</span> 决策汇总与执行成果
+              <h3 class="panel-title" style="margin-bottom:0;">
+                <svg class="icon-svg title-icon"><use href="#icon-target"/></svg> 决策汇总与执行成果
               </h3>
               <span class="badge badge-success" id="result-status-badge" style="display:none;">已完成</span>
             </div>
 
             <div id="result-content-container">
               <div class="empty-state">
-                <span class="empty-icon">📊</span>
+                <svg class="icon-svg empty-svg"><use href="#icon-bar-chart"/></svg>
                 <p>协作成果将在此处汇总</p>
-                <small>包含多方比价最优选、订单统一物流或数字预约凭证</small>
+                <small>包含含运费到手价最优选、订单统一物流或数字预约凭证</small>
               </div>
             </div>
           </div>
@@ -285,24 +502,24 @@
     <section id="view-trust" class="view-section">
       <div class="section-header">
         <div>
-          <h2>智能体信任榜单 (Trust Registry & Leaderboard)</h2>
-          <p class="subtitle">完全透明的去中心化可验证信任机制：由来源验真 (0-30)、调用成功率 (0-40) 与响应延迟 (0-30) 综合合成。</p>
+          <h2>智能体信任榜单 (Trust Registry &amp; Leaderboard)</h2>
+          <p class="subtitle">完全透明的去中心化可验证信任机制：由来源验真 (0-30)、调用成功率 (0-40) 与响应延迟 (0-30) 综合合成，并支持三态熔断隔离与半开自动恢复。</p>
         </div>
       </div>
 
       <div class="trust-overview-cards">
         <div class="info-card">
-          <div class="card-icon">🔏</div>
+          <div class="card-icon-box"><svg class="icon-svg"><use href="#icon-lock"/></svg></div>
           <h4>来源可验证性 (0-30分)</h4>
-          <p>检查 <code>/.well-known/agent-network.json</code> 是否可公网解析、域名与 Endpoint 匹配度及签名凭据。杜绝虚假冒名。</p>
+          <p>检查 <code>/.well-known/agent-network.json</code> 是否可解析、域名与 Endpoint 匹配度及 SHA-256 签名凭据，支持详情页实时重新验真。</p>
         </div>
         <div class="info-card">
-          <div class="card-icon">📈</div>
-          <h4>历史调用成功率 (0-40分)</h4>
-          <p>基于机器调用日志（<code>calls_ok / calls_total</code>），真实反应商家智能体的服务可用性与履约稳定性。</p>
+          <div class="card-icon-box"><svg class="icon-svg"><use href="#icon-trending-up"/></svg></div>
+          <h4>历史成功率与三态熔断 (0-40分)</h4>
+          <p>基于真实调用日志计算并施加连败衰减；连续失败 3 次触发熔断隔离，冷却期后进入半开试探恢复，避免永久误杀。</p>
         </div>
         <div class="info-card">
-          <div class="card-icon">⚡</div>
+          <div class="card-icon-box"><svg class="icon-svg"><use href="#icon-zap"/></svg></div>
           <h4>响应延迟分位数 (0-30分)</h4>
           <p>测量 p50 往返耗时：小于 200ms 得满分，大于 2000ms 得零分。保障多智能体协作链条的高效敏捷。</p>
         </div>
@@ -312,7 +529,7 @@
       <div class="trust-charts-card" id="trust-charts-card">
         <div class="trust-charts-header">
           <div>
-            <h3 class="panel-title" style="margin-bottom:0.15rem;"><span class="icon">📉</span> 历史调用统计与信任曲线（纯 SVG 实时绘制）</h3>
+            <h3 class="panel-title" style="margin-bottom:0.15rem;"><svg class="icon-svg title-icon"><use href="#icon-activity"/></svg> 历史调用统计与信任曲线（纯 SVG 实时绘制）</h3>
             <p class="small-text" style="margin-bottom:0;">基于每次真实调用日志动态更新，无外部图表库依赖</p>
           </div>
           <select id="trust-chart-agent-select" class="form-input" style="max-width:260px;" onchange="app.renderTrustHistoryCharts()">
@@ -324,7 +541,7 @@
           <div class="svg-chart-box">
             <div class="svg-chart-title">
               <span>信任分变化曲线 (0–100)</span>
-              <span class="mono-meta" id="chart-trust-summary">—</span>
+              <span class="mono-meta tabular" id="chart-trust-summary">—</span>
             </div>
             <svg id="svg-trust-chart" viewBox="0 0 420 170" preserveAspectRatio="none"></svg>
           </div>
@@ -332,7 +549,7 @@
           <div class="svg-chart-box">
             <div class="svg-chart-title">
               <span>历史响应延迟 (ms) 与调用成败</span>
-              <span class="mono-meta" id="chart-latency-summary">—</span>
+              <span class="mono-meta tabular" id="chart-latency-summary">—</span>
             </div>
             <svg id="svg-latency-chart" viewBox="0 0 420 170" preserveAspectRatio="none"></svg>
           </div>
@@ -344,12 +561,12 @@
           <thead>
             <tr>
               <th>排名</th>
-              <th>商家智能体</th>
+              <th>商家智能体 / 验真状态</th>
               <th>综合信任分</th>
               <th>细项得分分布 (验真 / 成功率 / 延迟)</th>
               <th>总调用 / 成功率</th>
               <th>p50 延迟</th>
-              <th>安全评级</th>
+              <th>熔断与评级</th>
             </tr>
           </thead>
           <tbody id="trust-leaderboard-body">
@@ -372,13 +589,13 @@
         <div class="partner-generator-box">
           <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.75rem;">
             <div>
-              <strong>🧪 评委一键复现：生成可被调用的演示端点 (Partner Site B)</strong>
+              <strong class="inline-icon-heading"><svg class="icon-svg"><use href="#icon-flask"/></svg> 评委一键复现：生成可被调用的演示端点 (Partner Site B)</strong>
               <p style="font-size:0.82rem; color:var(--text-muted); margin-top:0.2rem;">
                 一键创建一个独立的开放智能体站点 B（拥有独立 <code>/.well-known/agent-network.json</code> 与可调用端点），用于复现跨站发现与跨站比价。
               </p>
             </div>
-            <button class="btn btn-primary btn-sm" id="btn-gen-partner" onclick="app.generateDemoPartner()">
-              <span>⚡</span> 一键生成演示端点
+            <button type="button" class="btn btn-primary btn-sm" id="btn-gen-partner" onclick="app.generateDemoPartner()">
+              <svg class="icon-svg"><use href="#icon-zap"/></svg> 一键生成演示端点
             </button>
           </div>
           <div id="demo-partner-info" class="partner-meta-grid" style="display:none;"></div>
@@ -386,11 +603,11 @@
 
         <div class="cross-site-input-row">
           <input type="text" id="cross-site-url" class="form-input" placeholder="输入外部站点 URL，如 http://localhost:8000 或生成的 Partner Site URL" value="http://localhost:8000">
-          <button class="btn btn-primary" onclick="app.discoverExternalSite()">
-            <span>🌐</span> 抓取并解析 Manifest
+          <button type="button" class="btn btn-primary" onclick="app.discoverExternalSite()">
+            <svg class="icon-svg"><use href="#icon-globe"/></svg> 抓取并解析 Manifest
           </button>
-          <button class="btn btn-outline" id="btn-cross-compare" onclick="app.runCrossSiteCompare()" disabled>
-            <span>🔄</span> A+B 跨站联合比价
+          <button type="button" class="btn btn-outline" id="btn-cross-compare" onclick="app.runCrossSiteCompare()" disabled>
+            <svg class="icon-svg"><use href="#icon-refresh"/></svg> A+B 跨站联合比价
           </button>
         </div>
 
@@ -399,7 +616,7 @@
 
         <div id="cross-site-results" class="mt-4">
           <div class="placeholder-tip">
-            提示：可先点击上方“⚡ 一键生成演示端点”创建 B 站节点并自动填充 URL，再点击“🌐 抓取并解析 Manifest”和“🔄 A+B 跨站联合比价”。
+            提示：可先点击上方“一键生成演示端点”创建 B 站节点并自动填充 URL，再点击“抓取并解析 Manifest”和“A+B 跨站联合比价”。
           </div>
         </div>
       </div>
@@ -416,31 +633,31 @@
 
       <div class="settings-grid">
         <div class="settings-card">
-          <h3 class="panel-title"><span class="icon">🤖</span> 自带模型 (BYO LLM Key)</h3>
+          <h3 class="panel-title"><svg class="icon-svg title-icon"><use href="#icon-cpu"/></svg> 自带模型 (BYO LLM Key)</h3>
           <p class="card-desc">纯本地存储（仅保存在浏览器 localStorage 中，绝不上传至任何中间服务器）。配置后，演示台的意图理解与用户交互可直接驱动真实大模型；未配置时使用纯本地规则引擎。</p>
 
           <div class="form-group">
-            <label>API Base URL</label>
+            <label for="setting-llm-base">API Base URL</label>
             <input type="text" id="setting-llm-base" class="form-input" placeholder="https://api.openai.com/v1 或兼容端点">
           </div>
           <div class="form-group">
-            <label>API Key</label>
+            <label for="setting-llm-key">API Key</label>
             <input type="password" id="setting-llm-key" class="form-input" placeholder="sk-...">
           </div>
           <div class="form-group">
-            <label>Model Name</label>
+            <label for="setting-llm-model">Model Name</label>
             <input type="text" id="setting-llm-model" class="form-input" placeholder="gpt-4o-mini 或 gemini-1.5-flash" value="gpt-4o-mini">
           </div>
 
           <div class="form-actions-inline">
-            <button class="btn btn-primary btn-sm" onclick="app.saveLLMSettings()">保存模型设置</button>
-            <button class="btn btn-outline btn-sm" onclick="app.clearLLMSettings()">清除 Key</button>
-            <span id="setting-saved-tip" class="saved-tip" style="display:none;">已保存至浏览器本地！</span>
+            <button type="button" class="btn btn-primary btn-sm" onclick="app.saveLLMSettings()">保存模型设置</button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="app.clearLLMSettings()">清除 Key</button>
+            <span id="setting-saved-tip" class="saved-tip" style="display:none;">已保存至浏览器本地</span>
           </div>
         </div>
 
         <div class="settings-card">
-          <h3 class="panel-title"><span class="icon">📦</span> 规范导出与数据重置</h3>
+          <h3 class="panel-title"><svg class="icon-svg title-icon"><use href="#icon-package"/></svg> 规范导出与数据重置</h3>
           <p class="card-desc">维护本站的 Open Agentic Web 标准发布物，或在演示测试后一键恢复干净状态。</p>
 
           <div class="action-list">
@@ -449,7 +666,7 @@
                 <strong>导出本站 Agent Network Manifest</strong>
                 <p>下载符合规范的 <code>agent-network.json</code> 清单文件。</p>
               </div>
-              <button class="btn btn-outline btn-sm" onclick="app.exportManifestDownload()">下载 JSON</button>
+              <button type="button" class="btn btn-outline btn-sm" onclick="app.exportManifestDownload()">下载 JSON</button>
             </div>
 
             <div class="action-item">
@@ -465,7 +682,7 @@
                 <strong>重置演示数据</strong>
                 <p>清空新增测试记录，将 6 个商家智能体恢复至初始种子状态。</p>
               </div>
-              <button class="btn btn-danger btn-sm" onclick="app.resetDemoData()">重置数据库</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick="app.resetDemoData()">重置数据库</button>
             </div>
           </div>
         </div>
@@ -475,20 +692,20 @@
   </main>
 
   <!-- Modal: Register New Agent -->
-  <div class="modal-backdrop" id="modal-register">
+  <div class="modal-backdrop" id="modal-register" role="dialog" aria-modal="true" aria-labelledby="modal-register-title">
     <div class="modal-box">
       <div class="modal-header">
-        <h3>发布新的小商家“智能体门面”</h3>
-        <button class="modal-close" onclick="app.closeRegisterModal()">&times;</button>
+        <h3 id="modal-register-title">发布新的小商家“智能体门面”</h3>
+        <button type="button" class="modal-close" aria-label="关闭" onclick="app.closeRegisterModal()">&times;</button>
       </div>
       <div class="modal-body">
         <form id="form-register-agent" onsubmit="app.handleRegisterSubmit(event)">
           <div class="form-group">
-            <label>商家/服务名称 <span class="req">*</span></label>
+            <label for="reg-name">商家/服务名称 <span class="req">*</span></label>
             <input type="text" id="reg-name" class="form-input" placeholder="例：老王胡同手冲咖啡 / 匠心修锁铺" required>
           </div>
           <div class="form-group">
-            <label>简介与服务特色 <span class="req">*</span></label>
+            <label for="reg-desc">简介与服务特色 <span class="req">*</span></label>
             <textarea id="reg-desc" class="form-input" rows="2" placeholder="例：精选云南微批次手冲豆，提供同城半小时急送与风味咨询" required></textarea>
           </div>
           <div class="form-group">
@@ -496,38 +713,42 @@
             <div class="checkbox-group">
               <label class="checkbox-pill">
                 <input type="checkbox" name="reg-caps" value="price.quote" checked>
-                <span>💰 实时报价 (price.quote)</span>
+                <svg class="icon-svg"><use href="#icon-tag"/></svg>
+                <span>实时报价 (price.quote)</span>
               </label>
               <label class="checkbox-pill">
                 <input type="checkbox" name="reg-caps" value="stock.check" checked>
-                <span>📦 库存查询 (stock.check)</span>
+                <svg class="icon-svg"><use href="#icon-package"/></svg>
+                <span>库存查询 (stock.check)</span>
               </label>
               <label class="checkbox-pill">
                 <input type="checkbox" name="reg-caps" value="order.status">
-                <span>🚚 订单状态追踪 (order.status)</span>
+                <svg class="icon-svg"><use href="#icon-truck"/></svg>
+                <span>订单状态追踪 (order.status)</span>
               </label>
               <label class="checkbox-pill">
                 <input type="checkbox" name="reg-caps" value="appointment.book">
-                <span>📅 到店/服务预约 (appointment.book)</span>
+                <svg class="icon-svg"><use href="#icon-calendar"/></svg>
+                <span>到店/服务预约 (appointment.book)</span>
               </label>
             </div>
           </div>
           <div class="form-row">
             <div class="form-group col-half">
-              <label>价格区间</label>
+              <label for="reg-price">价格区间</label>
               <input type="text" id="reg-price" class="form-input" value="¥30–¥300" placeholder="¥50–¥500">
             </div>
             <div class="form-group col-half">
-              <label>营业时间</label>
+              <label for="reg-hours">营业时间</label>
               <input type="text" id="reg-hours" class="form-input" value="09:00–21:00" placeholder="09:00–21:00">
             </div>
           </div>
           <div class="form-group">
-            <label>招牌商品与参考价（可选，每行格式：<code>商品名:单价</code> 或 <code>商品名:单价:库存</code>）</label>
+            <label for="reg-catalog">招牌商品与参考价（可选，每行格式：<code>商品名:单价</code> 或 <code>商品名:单价:库存</code>）</label>
             <textarea id="reg-catalog" class="form-input" rows="2" placeholder="例：手冲耶加雪菲 250g: 78: 25&#10;挂耳咖啡礼盒: 48: 40"></textarea>
           </div>
           <div class="form-group">
-            <label>调用 Endpoint (默认自动生成本地端点)</label>
+            <label for="reg-endpoint">调用 Endpoint (默认自动生成本地端点)</label>
             <input type="text" id="reg-endpoint" class="form-input" placeholder="留空则自动注册至 /api/agents/{id}/invoke">
           </div>
           <div class="modal-footer">
@@ -540,31 +761,39 @@
   </div>
 
   <!-- Modal: Agent Detail & Interactive Test Invoke Drawer -->
-  <div class="modal-backdrop" id="modal-agent-detail">
+  <div class="modal-backdrop" id="modal-agent-detail" role="dialog" aria-modal="true" aria-labelledby="modal-agent-name">
     <div class="modal-box modal-lg">
       <div class="modal-header">
         <div class="agent-title-bar">
-          <span class="agent-avatar" id="modal-agent-avatar">🏪</span>
+          <span class="agent-avatar-box" id="modal-agent-avatar"><svg class="icon-svg"><use href="#icon-store"/></svg></span>
           <div>
             <h3 id="modal-agent-name">商家名称</h3>
             <span class="mono-id" id="modal-agent-id">shop-xxx</span>
           </div>
         </div>
-        <button class="modal-close" onclick="app.closeAgentDetailModal()">&times;</button>
+        <button type="button" class="modal-close" aria-label="关闭" onclick="app.closeAgentDetailModal()">&times;</button>
       </div>
 
       <div class="modal-body">
         <p class="detail-desc" id="modal-agent-desc"></p>
-        
+
         <div class="meta-tags-row" id="modal-agent-caps"></div>
 
         <!-- Trust Breakdown Section -->
         <div class="trust-breakdown-box">
-          <div class="trust-summary-head">
-            <span class="trust-badge-large" id="modal-trust-badge">87</span>
-            <div>
-              <strong>综合信任分评级</strong>
-              <p class="trust-sub">由智能体验证引擎自动实时计算</p>
+          <div class="trust-summary-head" style="justify-content:space-between; flex-wrap:wrap; gap:0.75rem;">
+            <div style="display:flex; align-items:center; gap:1rem;">
+              <span class="trust-badge-large tabular" id="modal-trust-badge">87</span>
+              <div>
+                <strong>综合信任分评级</strong>
+                <p class="trust-sub" id="modal-verify-summary">来源验真状态加载中...</p>
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.5rem;">
+              <span class="badge badge-success" id="modal-circuit-badge">正常运行</span>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-reverify-agent" onclick="app.reverifySelectedAgent()">
+                <svg class="icon-svg"><use href="#icon-refresh"/></svg> 重新验真
+              </button>
             </div>
           </div>
 
@@ -572,7 +801,7 @@
             <div class="bar-row">
               <div class="bar-label">
                 <span>来源可验证性</span>
-                <strong id="bar-val-verifiable">30 / 30</strong>
+                <strong class="tabular" id="bar-val-verifiable">30 / 30</strong>
               </div>
               <div class="bar-track">
                 <div class="bar-fill fill-green" id="bar-fill-verifiable" style="width: 100%;"></div>
@@ -582,7 +811,7 @@
             <div class="bar-row">
               <div class="bar-label">
                 <span>历史调用成功率</span>
-                <strong id="bar-val-success">38 / 40</strong>
+                <strong class="tabular" id="bar-val-success">38 / 40</strong>
               </div>
               <div class="bar-track">
                 <div class="bar-fill fill-blue" id="bar-fill-success" style="width: 95%;"></div>
@@ -592,7 +821,7 @@
             <div class="bar-row">
               <div class="bar-label">
                 <span>响应延迟分位数</span>
-                <strong id="bar-val-latency">28 / 30</strong>
+                <strong class="tabular" id="bar-val-latency">28 / 30</strong>
               </div>
               <div class="bar-track">
                 <div class="bar-fill fill-amber" id="bar-fill-latency" style="width: 93%;"></div>
@@ -600,7 +829,7 @@
             </div>
           </div>
 
-          <div class="call-stats-strip">
+          <div class="call-stats-strip tabular">
             <span>总调用次数: <strong id="modal-stat-total">128</strong></span>
             <span>成功调用: <strong id="modal-stat-ok">121</strong></span>
             <span>中位延迟: <strong id="modal-stat-p50">210ms</strong></span>
@@ -612,32 +841,32 @@
 
         <!-- Interactive Test Invoke Form -->
         <div class="test-invoke-box">
-          <h4>🧪 试调用 (Interactive Test Invocation)</h4>
+          <h4 class="inline-icon-heading"><svg class="icon-svg"><use href="#icon-flask"/></svg> 试调用 (Interactive Test Invocation)</h4>
           <p class="small-text">直接作为外部智能体对该节点发起调用测试，每次调用将更新该商家的信任分与延迟样本：</p>
-          
+
           <div class="form-row">
             <div class="form-group col-half">
-              <label>选择测试能力</label>
+              <label for="invoke-capability-select">选择测试能力</label>
               <select id="invoke-capability-select" class="form-input" onchange="app.onInvokeCapChange(this.value)">
                 <!-- populated dynamically -->
               </select>
             </div>
             <div class="form-group col-half">
-              <label>参数 (JSON)</label>
+              <label for="invoke-params-input">参数 (JSON)</label>
               <input type="text" id="invoke-params-input" class="form-input" value='{"item": "西湖龙井 250g", "quantity": 1}'>
             </div>
           </div>
 
           <div class="invoke-actions">
-            <button class="btn btn-primary btn-sm" id="btn-invoke-submit" onclick="app.executeTestInvoke()">
-              <span>⚡</span> 发起调用
+            <button type="button" class="btn btn-primary btn-sm" id="btn-invoke-submit" onclick="app.executeTestInvoke()">
+              <svg class="icon-svg"><use href="#icon-zap"/></svg> 发起调用
             </button>
           </div>
 
           <div class="invoke-result-area" id="invoke-result-container" style="display:none;">
             <div class="result-top-meta">
               <span class="badge badge-success" id="invoke-badge-status">成功 200 OK</span>
-              <span class="mono-meta" id="invoke-badge-lat">耗时: 112ms</span>
+              <span class="mono-meta tabular" id="invoke-badge-lat">耗时: 112ms</span>
             </div>
             <pre class="json-code" id="invoke-result-json"></pre>
           </div>
@@ -647,18 +876,20 @@
   </div>
 
   <!-- Modal: Low-Trust Risk Warning -->
-  <div class="modal-backdrop" id="modal-risk-warning">
+  <div class="modal-backdrop" id="modal-risk-warning" role="dialog" aria-modal="true" aria-labelledby="modal-risk-title">
     <div class="modal-box" style="max-width:480px;">
       <div class="modal-header" style="background:#fef2f2; border-bottom-color:#fecaca;">
-        <h3 style="color:#991b1b;">⚠️ 低信任分智能体风险提示</h3>
-        <button class="modal-close" onclick="app.resolveRiskWarning(false)">&times;</button>
+        <h3 id="modal-risk-title" class="inline-icon-heading" style="color:#991b1b;">
+          <svg class="icon-svg"><use href="#icon-alert-triangle"/></svg> 低信任分智能体风险提示
+        </h3>
+        <button type="button" class="modal-close" aria-label="关闭" onclick="app.resolveRiskWarning(false)">&times;</button>
       </div>
       <div class="modal-body">
         <div class="risk-warning-banner" id="risk-warning-detail">
           该智能体当前信任分较低或来源尚未通过完全验证，继续调用可能面临报价失真、超时或失败风险。
         </div>
         <p style="font-size:0.85rem; color:var(--text-muted); margin-bottom:1rem;">
-          建议优先选择信任分 ≥ 80 且已完成 Manifest 验真的节点；若确认需要测试该节点，请点击下方“确认继续调用”。
+          建议优先选择信任分 &ge; 80 且已完成 Manifest 验真的节点；若确认需要测试该节点，请点击下方“确认继续调用”。
         </p>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" onclick="app.resolveRiskWarning(false)">取消调用</button>
@@ -683,6 +914,7 @@
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
+  <!--SSR_INITIAL_AGENTS_JSON-->
   <script src="/static/app.js"></script>
 </body>
 </html>
