@@ -67,7 +67,9 @@ const app = {
   circuitBadgeHtml(agent) {
     const state = agent.circuit_state || (agent.circuit_open || agent.verification?.circuit_open ? 'open' : 'closed');
     if (state === 'open') {
-      return `<span class="badge badge-danger" title="连续失败触发熔断隔离">${ICON_SVG('shield-alert')}熔断隔离</span>`;
+      const pf = Number(agent.probe_failures || agent.verification?.probe_failures || 0);
+      const mult = pf > 0 ? ` 退避×${Math.pow(2, Math.min(4, pf))}` : '';
+      return `<span class="badge badge-danger" title="连续失败触发指数退避熔断隔离">${ICON_SVG('shield-alert')}熔断隔离${mult}</span>`;
     }
     if (state === 'half_open') {
       return `<span class="badge badge-warning" title="冷却结束，等待半开试探探测">${ICON_SVG('refresh')}半开探测</span>`;
@@ -95,6 +97,11 @@ const app = {
   async init() {
     this.bindEvents();
     this.loadLLMSettings();
+
+    const crossUrl = document.getElementById('cross-site-url');
+    if (crossUrl && (!crossUrl.value || crossUrl.value === 'http://localhost:8000') && window.location.origin.startsWith('http')) {
+      crossUrl.value = window.location.origin;
+    }
 
     const ssrEl = document.getElementById('initial-agents-data');
     if (ssrEl && ssrEl.textContent) {
@@ -401,15 +408,22 @@ const app = {
     if (verifySummary) {
       const reasonTxt = this.verifyReasonLabel(agent.verify_reason);
       const ts = agent.verified_at ? new Date(agent.verified_at).toLocaleString('zh-CN', { hour12: false }) : '未记录';
-      verifySummary.innerText = `${reasonTxt} · 上次验真: ${ts}`;
+      const cdRem = Number(agent.cooldown_remaining_sec || 0);
+      const cdEff = Number(agent.effective_cooldown_sec || 60);
+      const backoffTxt = (agent.circuit_state === 'open' && cdRem > 0)
+        ? ` · 下次探测 ${Math.ceil(cdRem)}s / 冷却 ${Math.round(cdEff)}s`
+        : '';
+      verifySummary.innerText = `${reasonTxt} · 上次验真: ${ts}${backoffTxt}`;
     }
 
     const circuitBadge = document.getElementById('modal-circuit-badge');
     if (circuitBadge) {
       const cs = agent.circuit_state || (agent.circuit_open ? 'open' : 'closed');
       if (cs === 'open') {
+        const pf = Number(agent.probe_failures || 0);
+        const mult = pf > 0 ? ` · 退避×${Math.pow(2, Math.min(4, pf))}` : '';
         circuitBadge.className = 'badge badge-danger';
-        circuitBadge.innerHTML = `${ICON_SVG('shield-alert')}熔断隔离 (连败 ${agent.recent_fail_streak || 0})`;
+        circuitBadge.innerHTML = `${ICON_SVG('shield-alert')}熔断隔离 (连败 ${agent.recent_fail_streak || 0}${mult})`;
       } else if (cs === 'half_open') {
         circuitBadge.className = 'badge badge-warning';
         circuitBadge.innerHTML = `${ICON_SVG('refresh')}半开探测 (待恢复)`;
@@ -462,6 +476,50 @@ const app = {
       document.getElementById('modal-agent-detail').classList.add('active');
     } catch (err) {
       this.showToast(`无法加载智能体详情: ${err.message}`, 'error');
+    }
+  },
+
+  async probeSelectedAgent() {
+    if (!this.state.selectedAgent) return;
+    const btn = document.getElementById('btn-probe-agent');
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `${ICON_SVG('activity')} 探测中...`;
+    }
+    try {
+      const res = await this.api(`/api/agents/${this.state.selectedAgent.id}/probe`, {
+        method: 'POST'
+      });
+      this.state.selectedAgent = res.agent;
+      this._syncDetailTrustUI(res.agent);
+      await this.fetchAgents();
+
+      const resBox = document.getElementById('invoke-result-container');
+      const jsonPre = document.getElementById('invoke-result-json');
+      const badgeStatus = document.getElementById('invoke-badge-status');
+      const badgeLat = document.getElementById('invoke-badge-lat');
+      if (resBox && jsonPre && badgeStatus && badgeLat) {
+        resBox.style.display = 'block';
+        jsonPre.innerText = JSON.stringify(res, null, 2);
+        badgeLat.innerText = `只读探测 (${res.probe_capability}) · ${res.latency_ms}ms`;
+        badgeStatus.className = `badge ${res.ok ? 'badge-success' : 'badge-danger'}`;
+        badgeStatus.innerText = res.recovered ? '探测通过 · 已恢复闭合' : (res.ok ? '健康探测通过' : '探测失败 · 退避升级');
+      }
+
+      if (res.recovered) {
+        this.showToast(`探测成功：节点已从 ${res.circuit_state_before} 自动恢复为 closed`, 'ok');
+      } else if (res.ok) {
+        this.showToast(`健康探测通过（${res.probe_capability}，${res.latency_ms}ms）`, 'ok');
+      } else {
+        this.showToast(`探测失败：冷却退避更新为 ${res.cooldown_after_sec}s（probe_failures=${res.probe_failures}）`, 'warn');
+      }
+    } catch (err) {
+      this.showToast(`主动探测失败: ${err.message}`, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = `${ICON_SVG('activity')} 主动探测`;
+      }
     }
   },
 
@@ -1829,6 +1887,9 @@ const app = {
       else if (agent.trust_score < 85) { grade = 'A'; gradeClass = 'badge-success'; }
 
       const circuitChip = this.circuitBadgeHtml(agent);
+      const backoffMeta = (agent.circuit_state === 'open' && Number(agent.cooldown_remaining_sec || 0) > 0)
+        ? `<span class="mono-meta tabular">下次探测 ${Math.ceil(agent.cooldown_remaining_sec)}s</span>`
+        : '';
 
       return `
         <tr>
@@ -1882,6 +1943,7 @@ const app = {
             <div style="display:flex; flex-direction:column; gap:0.25rem; align-items:flex-start;">
               <span class="badge ${gradeClass}">${grade}</span>
               ${circuitChip || '<span class="mono-meta">闭合正常</span>'}
+              ${backoffMeta}
             </div>
           </td>
         </tr>
@@ -1910,16 +1972,16 @@ const app = {
   _drawSvgCurve(svgEl, values, minY, maxY, strokeColor, fillColor, statuses = null) {
     if (!svgEl) return;
     if (!values || values.length === 0) {
-      svgEl.innerHTML = `<text x="210" y="90" text-anchor="middle" fill="#6b7280" font-size="12">暂无历史调用数据</text>`;
+      svgEl.innerHTML = `<text x="280" y="96" text-anchor="middle" fill="#6b7280" font-size="13">暂无历史调用数据</text>`;
       return;
     }
 
-    const W = 420;
-    const H = 170;
-    const padL = 36;
-    const padR = 14;
-    const padT = 16;
-    const padB = 26;
+    const W = 560;
+    const H = 190;
+    const padL = 44;
+    const padR = 18;
+    const padT = 18;
+    const padB = 30;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const rangeY = Math.max(1, maxY - minY);
@@ -1943,17 +2005,17 @@ const app = {
       { y: padT + plotH, label: minY }
     ].map(g => `
       <line x1="${padL}" y1="${g.y}" x2="${W - padR}" y2="${g.y}" stroke="#e5e0d3" stroke-dasharray="3,3" stroke-width="1"/>
-      <text x="${padL - 5}" y="${g.y + 4}" text-anchor="end" fill="#6b7280" font-size="10" font-family="monospace">${g.label}</text>
+      <text x="${padL - 8}" y="${g.y + 4}" text-anchor="end" fill="#6b7280" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">${g.label}</text>
     `).join('');
 
     const dots = coords.map((p, idx) => {
       const dotColor = statuses ? (p.ok ? '#10b981' : '#ef4444') : strokeColor;
       return `
-        <circle cx="${p.x}" cy="${p.y}" r="3.5" fill="${dotColor}" stroke="#ffffff" stroke-width="1.5">
+        <circle cx="${p.x}" cy="${p.y}" r="4" fill="${dotColor}" stroke="#ffffff" stroke-width="1.6">
           <title>样本 #${idx + 1}: ${p.val}</title>
         </circle>
         ${idx === 0 || idx === coords.length - 1 || idx === Math.floor(coords.length / 2)
-          ? `<text x="${p.x}" y="${H - 7}" text-anchor="middle" fill="#9ca3af" font-size="9" font-family="monospace">#${idx + 1}</text>`
+          ? `<text x="${p.x}" y="${H - 8}" text-anchor="middle" fill="#6b7280" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">#${idx + 1}</text>`
           : ''}
       `;
     }).join('');
@@ -2169,7 +2231,7 @@ const app = {
         <div class="invoke-result-area">
           <div class="result-top-meta">
             <div>
-              <span class="badge ${res.ok ? 'badge-success' : 'badge-warning'}">${res.ok ? '跨站调用成功' : '调用失败'}</span>
+              <span class="badge ${res.ok ? 'badge-success' : (res.schema_rejected ? 'badge-danger' : 'badge-warning')}">${res.ok ? '跨站调用成功' : (res.schema_rejected ? 'Schema 校验拦截' : '调用失败')}</span>
               <span class="badge badge-neutral" style="margin-left:0.4rem;">来源站点: ${this.escapeHtml(res.source_site)}</span>
             </div>
             <span class="mono-meta tabular">${this.escapeHtml(ag.id)} (${this.escapeHtml(cap)}) · ${res.latency_ms}ms</span>

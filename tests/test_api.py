@@ -381,6 +381,7 @@ class TestAPIEndpoints(unittest.TestCase):
             "modal-agent-catalog",
             "toast-container",
             "btn-reverify-agent",
+            "btn-probe-agent",
             "modal-circuit-badge",
             "initial-agents-data",
             "stat-verified-count",

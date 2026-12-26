@@ -377,7 +377,7 @@
               <label for="play-nl-input" style="font-size:0.825rem; font-weight:600; display:block; margin-bottom:0.35rem;">
                 自然语言指令（可选，配置 BYO LLM 后由大模型理解并生成回复）
               </label>
-              <input type="text" id="play-nl-input" class="form-input" placeholder="例：帮我比价 2 份西湖龙井 250g，找到手价最低的商家">
+              <input type="text" id="play-nl-input" class="form-input" placeholder="例：比价 2 份龙井 250g，找最低到手价">
             </div>
 
             <div id="scenario-form-container">
@@ -470,7 +470,13 @@
               <div class="empty-state">
                 <svg class="icon-svg empty-svg"><use href="#icon-compass"/></svg>
                 <p>点击“开始智能体协作”运行选定场景</p>
-                <small>智能体间的发现、校验与响应过程将逐条以卡片形式实时追加</small>
+                <small>智能体间的发现、验真、熔断与响应过程将逐条实时追加</small>
+                <div class="pipeline-preview" aria-hidden="true">
+                  <div class="pipeline-stage"><span class="stage-num">01</span><span>动态发现 Manifest 能力节点</span></div>
+                  <div class="pipeline-stage"><span class="stage-num">02</span><span>三维信任分与指数退避熔断校验</span></div>
+                  <div class="pipeline-stage"><span class="stage-num">03</span><span>并行调用与响应 Schema 防投毒</span></div>
+                  <div class="pipeline-stage"><span class="stage-num">04</span><span>实付到手价（含运费与库存）汇总</span></div>
+                </div>
               </div>
             </div>
           </div>
@@ -478,7 +484,7 @@
 
         <!-- Col 3: Result Dashboard -->
         <div class="play-col result-panel">
-          <div class="panel-card">
+          <div class="panel-card result-card">
             <div class="result-header">
               <h3 class="panel-title" style="margin-bottom:0;">
                 <svg class="icon-svg title-icon"><use href="#icon-target"/></svg> 决策汇总与执行成果
@@ -543,7 +549,7 @@
               <span>信任分变化曲线 (0–100)</span>
               <span class="mono-meta tabular" id="chart-trust-summary">—</span>
             </div>
-            <svg id="svg-trust-chart" viewBox="0 0 420 170" preserveAspectRatio="none"></svg>
+            <svg id="svg-trust-chart" viewBox="0 0 560 190" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
 
           <div class="svg-chart-box">
@@ -551,7 +557,7 @@
               <span>历史响应延迟 (ms) 与调用成败</span>
               <span class="mono-meta tabular" id="chart-latency-summary">—</span>
             </div>
-            <svg id="svg-latency-chart" viewBox="0 0 420 170" preserveAspectRatio="none"></svg>
+            <svg id="svg-latency-chart" viewBox="0 0 560 190" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
         </div>
       </div>
@@ -789,8 +795,11 @@
                 <p class="trust-sub" id="modal-verify-summary">来源验真状态加载中...</p>
               </div>
             </div>
-            <div style="display:flex; align-items:center; gap:0.5rem;">
+            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap; justify-content:flex-end;">
               <span class="badge badge-success" id="modal-circuit-badge">正常运行</span>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-probe-agent" onclick="app.probeSelectedAgent()" title="发起单次只读探测以验证恢复或更新退避冷却">
+                <svg class="icon-svg"><use href="#icon-activity"/></svg> 主动探测
+              </button>
               <button type="button" class="btn btn-outline btn-sm" id="btn-reverify-agent" onclick="app.reverifySelectedAgent()">
                 <svg class="icon-svg"><use href="#icon-refresh"/></svg> 重新验真
               </button>

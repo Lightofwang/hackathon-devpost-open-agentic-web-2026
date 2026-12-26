@@ -50,6 +50,9 @@ body {
   font-family: var(--font-sans);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
 }
 
 /* Header & Nav */
@@ -115,7 +118,7 @@ body {
   padding: 0.5rem 0.85rem;
   border-radius: var(--radius-md);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
   display: flex;
   align-items: center;
   gap: 0.4rem;
@@ -152,7 +155,7 @@ body {
   border: 1px solid transparent;
   cursor: pointer;
   text-decoration: none;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 
 .btn-sm {
@@ -211,8 +214,10 @@ body {
 /* Layout */
 .main-content {
   max-width: 1400px;
+  width: 100%;
+  flex: 1 0 auto;
   margin: 0 auto;
-  padding: 1.5rem;
+  padding: 1.5rem 1.5rem 2.5rem;
 }
 
 .view-section {
@@ -665,6 +670,59 @@ body {
   max-height: 760px;
   display: flex;
   flex-direction: column;
+}
+
+.result-card {
+  min-height: 580px;
+  display: flex;
+  flex-direction: column;
+}
+
+.result-card #result-content-container {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.result-card .empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.pipeline-preview {
+  margin-top: 1.5rem;
+  width: 100%;
+  max-width: 340px;
+  margin-left: auto;
+  margin-right: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  text-align: left;
+}
+
+.pipeline-stage {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-color);
+  background-color: var(--bg-surface-soft);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.stage-num {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--primary);
+  background-color: var(--primary-light);
+  padding: 0.15rem 0.4rem;
+  border-radius: var(--radius-sm);
 }
 
 .timeline-header {
@@ -1485,7 +1543,8 @@ body {
 
 .svg-chart-box svg {
   width: 100%;
-  height: 170px;
+  height: auto;
+  aspect-ratio: 560 / 190;
   display: block;
 }
 
@@ -1595,9 +1654,9 @@ body {
 
 /* Footer */
 .footer {
-  margin-top: 4rem;
+  margin-top: auto;
   border-top: 1px solid var(--border-color);
-  padding: 2rem 1.5rem;
+  padding: 1.5rem 1.5rem;
   background-color: var(--bg-surface-soft);
   color: var(--text-muted);
   font-size: 0.85rem;
