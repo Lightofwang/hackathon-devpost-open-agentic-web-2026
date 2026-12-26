@@ -5,38 +5,41 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688.svg)](https://fastapi.tiangolo.com)
 [![Zero-Paid-API](https://img.shields.io/badge/Zero--Paid--API-100%25%20Offline%20Ready-success.svg)](#零付费本地引擎与-byo-llm)
-[![Tests](https://img.shields.io/badge/Tests-39%20Passed-brightgreen.svg)](#自动化测试-automated-testing)
+[![Tests](https://img.shields.io/badge/Tests-45%20Passed-brightgreen.svg)](#自动化测试-automated-testing)
 [![Coverage](https://img.shields.io/badge/Spec%20Coverage-100%25%20Audited-1e4d3a.svg)](COVERAGE.md)
 [![Judges](https://img.shields.io/badge/Judges-Quickstart%20Guide-d97706.svg)](JUDGES.md)
 
 ---
 
-## 📊 对照实验核心结果 (Controlled Experiment Benchmark)
+## 对照实验与消融核心结果 (Controlled Experiment & Ablation Benchmark)
 
-在相同 **90 项多智能体协作任务**（30 项比价 + 30 项订单追踪 + 30 项服务预约）与相同 **11 个智能体生态**（6 个已验真本地商家 + 3 个未验真降级 HTTP 节点 + 1 个突发持续宕机已验真节点 + 1 个闪断后恢复已验真节点）上，对比**延迟优先 + 并行比价 + 单次重试强基线 (Latency-Greedy + Parallel Compare + 1-Retry Baseline)** 与 **AgentBazaar（三维信任 + Manifest 验真 + 三态熔断/半开恢复 + 到手价并行调度）**：
+在相同 **120 项多智能体协作任务**（40 项比价 + 40 项订单追踪 + 40 项服务预约）与相同 **12 个智能体生态**（6 个已验真本地商家 + 3 个未验真降级 HTTP 节点 + 1 个突发持续宕机已验真节点 + 1 个闪断后恢复已验真节点 + 1 个已验真但运行中返回 `¥-5` 异常负价报文的投毒 HTTP 节点）上，对比**强基线（延迟优先 + 4路并行 + 1次重试）**、**消融组（Schema 防投毒 + 固定冷却期熔断）** 与 **完整 AgentBazaar（Schema 防投毒 + 指数退避熔断 + 到手价并行）**：
 
-| 指标 (Metric) | 强基线（延迟优先 + 并行4路 + 1次重试） | AgentBazaar（信任 + 验真 + 三态熔断 + 并行） | 实测变化 |
-|---|---:|---:|---|
-| 任务完成率 (Task Success Rate) | 88.9% (80/90) | **100.0% (90/90)** | **+11.1 pp** |
-| 分场景完成（比价 / 追踪 / 预约） | 30/30 · 26/30 · 24/30 | **30/30 · 30/30 · 30/30** | 追踪 +4 · 预约 +6 |
-| 单次调用错误率 (Invocation Error Rate) | 33.5% (69/206) | **4.3% (9/210)** | **-29.2 pp** |
-| 异常/故障节点命中率 (Degraded Node Hits) | 50.0% (103/206) | **6.7% (14/210)** | **-43.3 pp** |
-| 未验真节点命中率 (Unverified Node Hits) | 32.0% (66/206) | **0.0% (0/210)** | **-32.0 pp** |
-| 每成功任务调用次数 (Invocations / Success) | 2.58 | **2.33** | **-9.7% 扇出** |
-| 平均端到端耗时 (Mean Latency) | 315.7 ms | **136.5 ms** | **2.31× faster** |
-| 中位耗时 (p50 Latency) | 230.8 ms | **114.6 ms** | **2.01× faster** |
-| 尾延迟 (p95 Tail Latency) | 875.8 ms | **287.2 ms** | **3.05× faster** |
-| 极端尾延迟 (p99 Tail Latency) | 879.5 ms | **287.4 ms** | **3.06× faster** |
-| 比价平均实付到手价 (Avg Best Landed Cost) | ¥177.5 (小计 ¥175.4) | **¥177.5 (小计 ¥175.3)** | 持平（详见披露） |
-| 半开探测与自动恢复 (Half-Open Probes / Recoveries) | 0 / 0 | **6 / 1** | 自动接回闪断节点 |
-| 缺货被误选次数 (Out-of-Stock Selected) | 0 | **0** | 0 缺货误选 |
-| 付费 API 成本 (Paid API Cost) | $0.00 | **$0.00** | 零外部付费 |
+| 指标 (Metric) | 强基线（无信任/验真/防投毒） | 消融组（固定冷却 `0.8s`） | **AgentBazaar（指数退避 `×2`）** | 相对基线 / 相对固定冷却 |
+|---|---:|---:|---:|---|
+| 任务完成率 (Task Success Rate) | 90.8% (109/120) | 100.0% (120/120) | **100.0% (120/120)** | **+9.2 pp**（追踪 +4 · 预约 +7） |
+| 分场景完成（比价 / 追踪 / 预约） | 40/40 · 36/40 · 33/40 | 40/40 · 40/40 · 40/40 | **40/40 · 40/40 · 40/40** | 全场景 100% |
+| 单次调用错误率 (Invocation Error Rate) | 30.7% (83/270) | 5.7% (16/280) | **4.3% (12/280)** | **-26.4 pp** / **-1.4 pp** |
+| 异常/故障节点命中率 (Degraded Hits) | 52.6% (142/270) | 8.2% (23/280) | **6.4% (18/280)** | **-46.2 pp** / **-1.8 pp** |
+| 未验真节点命中率 (Unverified Hits) | 29.6% (80/270) | 0.0% (0/280) | **0.0% (0/280)** | **-29.6 pp**（零命中） |
+| 恶意负价/畸形报价被误选次数 | 9 | 0 | **0** | **100% 拦截**（Schema 拒绝 4 次） |
+| 比价有效平均到手价 (Valid Landed) | ¥201.2（含负价失真均值 ¥153.9） | ¥185.7 | **¥185.6**（小计 ¥183.4） | **省 ¥15.6**（剔除投毒） |
+| 每成功任务调用次数 (Invocations / OK) | 2.48 | 2.33 | **2.33** | **-6.0% 扇出** |
+| 平均端到端耗时 (Mean Latency) | 305.1 ms | 131.7 ms | **131.1 ms** | **2.33× faster** |
+| 中位耗时 (p50 Latency) | 225.2 ms | 115.4 ms | **119.2 ms** | **1.89× faster** |
+| 尾延迟 (p95 / p99 Tail Latency) | 876.0 / 936.3 ms | 267.7 / 287.6 ms | **267.6 / 288.0 ms** | **3.27× / 3.25× faster** |
+| 半开探测总次数 (Half-Open Probes) | 0 | 11 | **6** | **-45.5%** 探测开销 |
+| 无效探测（持续宕机 + 投毒节点） | 0 | 4 + 4 = 8 | **2 + 2 = 4** | **-50.0%** 无效探测 |
+| 最大退避倍率 (Max Backoff Mult.) | 1× | 1× | **4×**（上限 16×） | 动态拉长故障冷却 |
+| 闪断自动恢复次数 (Recoveries) | 0 | 1 | **0** | 详见诚实权衡披露 |
+| 缺货被误选次数 (OOS Selected) | 0 | 0 | **0** | 0 缺货误选 |
+| 付费 API 成本 (Paid API Cost) | $0.00 | $0.00 | **$0.00** | 零外部付费 |
 
-> **方法说明与诚实披露 (Method & Limitations):** 可通过 `python3 experiment.py` 一键复现（结果写入 [`experiment_results.json`](experiment_results.json)）。相比上一轮（60 项任务、10 个节点、串行基线），本轮将工作负载扩大至 **90 项任务 / 11 个节点**，并为强基线也开启了 `compare-price` **4 路并行查询**（消除“并行 vs 串行”的基线偏置），同时新增 `p99`、实付到手价（商品+运费）、未验真命中率、每成功任务调用开销以及三态熔断半开恢复指标。**实测发现与代价披露：** (1) AgentBazaar 零命中屏蔽了全部 3 个未验真节点（`0/210` vs 基线 `66/206`）；(2) 实验途中真实捕获并修复了两处半开调度缺陷（连败 2 次软降权饿死与未验真节点挤占候选窗）；(3) 采用固定冷却期（实验设定 `0.8s`，生产默认 `60s`）进行半开探测带来 **1 次闪断节点自动恢复**，但也向持续宕机节点发送了 **5 次失败探测**（使单次调用错误率从 `1.9%` 升至 `4.3%`、p95 从 `210.8ms` 升至 `287.2ms`；后续可引入指数退避降低持续故障节点的探测成本）；(4) 给强基线同样开启 4 路并行后，比价平均到手价（¥177.5 vs ¥177.5）持平且 p50 加速比收窄至 `2.01×`（如实反映并行对等后的真实收益来源）；(5) 6 个种子商家仍由本地确定性规则引擎与商品目录驱动，非真实商家 ERP。
+> **方法说明与诚实披露 (Method & Limitations):** 可通过 `python3 experiment.py` 一键复现三组对照与消融结果（写入 [`experiment_results.json`](experiment_results.json)）。相比上一轮（90 项任务 / 11 个节点 / 2 组对比），本轮扩展至 **120 项任务 / 12 个节点**，新增已验真但运行中投毒的 `ext-poison-06`（返回 HTTP 200 `ok: true` 但单价为 `-5`），并加入**固定冷却期 vs 指数退避熔断**直接消融实验。**实测发现与代价披露：** (1) 强基线因缺少响应 Schema 校验，**9 次误选 `¥-5` 恶意负价**，将表面平均到手价扭曲至虚假的 `¥153.9`（剔除异常后的有效均值实为 `¥201.2`，AgentBazaar 实为 `¥185.6`）；(2) 指数退避（基础冷却 `0.8s`，失败后按 `2×` 翻倍，上限 `16×`）相对固定冷却期将**总探测次数减少 45.5%（`11 → 6`）**、**持续宕机/投毒节点的无效探测减半（`8 → 4`）**，单次错误率从 `5.7%` 降至 `4.3%`；(3) **真实权衡**：在约 `4.8s` 的短时比价窗口内，固定冷却期自动恢复了 1 次闪断节点（`recoveries=1`），而指数退避因冷却翻倍至 `1.6s → 3.2s` 未在该短窗口内触发恢复探测（`recoveries=0`）——这正是系统同步提供商家自助 **`POST /api/agents/{id}/probe`（主动只读探测）** 的原因，商家修复故障后无需等待退避到期即可一键恢复；(4) 实验过程捕获并修复了 `track-order` / `book-appointment` 在 `verify_trust` 阶段提前计数半开探测导致计数虚高的统计缺陷；(5) 6 个种子商家仍由本地确定性规则引擎与商品目录驱动，非真实商家 ERP。
 
 ---
 
-## 📖 项目简介 (Overview)
+## 项目简介 (Overview)
 
 **AgentBazaar** 是专为 **Open Agentic Web Challenge**（由 Cognizant 主办，MIT Media Lab NANDA、Mozilla Otari 与 AWS 联合参与）打造的开放智能体网站基础设施与去中心化信任注册表。
 
@@ -51,7 +54,7 @@ AgentBazaar 同时解决了两大关键瓶颈：
 
 ---
 
-## 🌟 核心特性 (Key Features)
+## 核心特性 (Key Features)
 
 ### 1. 符合 Open Agentic Web 规范的标准 Manifest
 - 任何注册的商家智能体会自动生成符合规范的机器可读清单，统一发布在 `/.well-known/agent-network.json`。
@@ -60,7 +63,8 @@ AgentBazaar 同时解决了两大关键瓶颈：
 ### 2. 原创三维去中心化信任评分与三态熔断（Tri-Signal Trust & Half-Open Circuit Breaker）
 每个智能体拥有 0–100 的透明信任分，由三项不可篡改的客观信号合成：
 - **来源可验证性 (0–30分)**：校验 Manifest 可访问性、Endpoint 域名一致性与 SHA-256 签名凭据；支持在详情页通过 `POST /api/agents/{id}/verify` **实时重新验真**并检测签名篡改；
-- **历史调用成功率 (0–40分)**：基于实际调用日志动态计算 `round(40 * calls_ok / calls_total)`，在连续失败 `>= 2` 次时施加近期衰减惩罚；连续失败 `>= 3` 次进入**熔断隔离 (`open`)**，冷却期结束后转为**半开试探 (`half_open`)**，探测成功自动恢复至 `closed`（失败则刷新冷却重新隔离）；
+- **历史调用成功率 (0–40分)**：基于实际调用日志动态计算 `round(40 * calls_ok / calls_total)`，在连续失败 `>= 2` 次时施加近期衰减惩罚；连续失败 `>= 3` 次进入**熔断隔离 (`open`)**，冷却期结束后转为**半开试探 (`half_open`)**；每次探测失败触发**指数退避（`2×` 翻倍，上限 `16×`）**并公开 `cooldown_remaining_sec` / `next_probe_at`，商家也可通过 **`POST /api/agents/{id}/probe`（主动只读探测）** 在修复故障后一键验证恢复；
+- **远程响应 Schema 防投毒校验 (`validate_capability_result`)**：拦截外部节点返回的负价/零价/NaN/非布尔库存/总价与单价×数量不一致或缺少预约确认码等畸形 HTTP 200 载荷，直接计入失败并触发熔断隔离，防止恶意节点污染比价排序；
 - **响应延迟分位数 (0–30分)**：基于真实请求的 p50 往返耗时进行阶梯计分（p50 <= 200ms 得满分 30 分，>= 2000ms 归零）。
 - 评分细项、验真原因与历史样本在前端公开展示，低分、未验真或熔断中的智能体在调用前会显示风险提示并在多智能体编排中自动故障转移。
 
@@ -80,7 +84,7 @@ AgentBazaar 同时解决了两大关键瓶颈：
 
 ---
 
-## 🏛️ 系统架构 (Architecture)
+## 系统架构 (Architecture)
 
 ```text
 hackathon-devpost-open-agentic-web-2026/
@@ -109,7 +113,7 @@ hackathon-devpost-open-agentic-web-2026/
 
 ---
 
-## 🚀 快速上手 (Quickstart)
+## 快速上手 (Quickstart)
 
 ### 1. 环境准备
 确保已安装 Python 3.10+。建议在虚拟环境或系统环境中安装依赖：
@@ -133,7 +137,7 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ---
 
-## 🔌 REST API 规范 (API Endpoints)
+## REST API 规范 (API Endpoints)
 
 所有接口统一返回 `application/json; charset=utf-8`。
 
@@ -145,6 +149,7 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 | `POST` | `/api/agents` | 注册新智能体门面（返回 201 与自动生成的 ID/Endpoint） |
 | `GET` | `/api/agents/{agent_id}` | 获取单个智能体详情、验真原因、熔断状态及三维信任评分细项 |
 | `POST` | `/api/agents/{agent_id}/verify` | 实时重新验真节点端点与 Manifest SHA-256 签名并更新信任分 |
+| `POST` | `/api/agents/{agent_id}/probe` | 发起单次只读健康探测，恢复已修复节点或按指数退避升级冷却 |
 | `POST` | `/api/agents/{agent_id}/invoke` | 调用指定智能体的某个具体能力（如 `price.quote`） |
 | `GET` | `/api/discover?url=<URL>` | 抓取并解析外部 Open Agentic Web 节点的 manifest |
 | `POST` | `/api/runs` | 创建一次多智能体协作任务（比价/订单追踪/服务预约） |
@@ -153,7 +158,7 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
 ---
 
-## 🧪 自动化测试 (Automated Testing)
+## 自动化测试 (Automated Testing)
 
 在项目根目录运行全量测试套件：
 
@@ -161,14 +166,14 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖范围包括（共 39 项）：
-1. **信任评分、来源验真与三态熔断单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零)、边界截断、Manifest SHA-256 签名防篡改、外部未验真端点降分、调用历史轨迹、连败 3 次触发熔断隔离与冷却期后半开探测恢复/再开启、连败 2 次软降权半开探测及验真持久化重算；
-2. **规则引擎、到手价目录定价与并发调度测试 (`test_engine.py`)**：验证同商品重复调用幂等性、商家自定义目录 (`catalog`) 单价/库存驱动、**实付到手价（商品小计 + 运费，满 ¥99 包邮）排序**、缺货降级与非法数量钳制、营业时间校验拦截非营业时段预约、订单前缀路由与熔断故障转移、低信任节点拦截，以及未验真节点不饿死已验真半开探测节点；
-3. **API 端点与前端完整性集成测试 (`test_api.py`)**：使用 FastAPI TestClient 全流程覆盖健康检查、带目录注册、排序检索、试调用、`POST /api/agents/{id}/verify` 实时 Manifest 验真与篡改检测、Manifest 签名校验、信任历史曲线、一键生成 Partner Site B 跨站发现与调用、协作场景、SSR 首屏水合渲染及零 CDN / 零 emoji 图标检查。
+测试覆盖范围包括（共 45 项，全部使用隔离临时 SQLite 数据库，绝不污染演示数据）：
+1. **信任评分、来源验真与指数退避熔断单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零)、边界截断、Manifest SHA-256 签名防篡改、外部未验真端点降分、调用历史轨迹、连败 3 次触发熔断隔离、冷却期后半开探测恢复/再开启、**指数退避冷却翻倍与上限封顶及恢复清零**、**旧版 SQLite 表自动迁移 `probe_failures`** 及验真持久化重算；
+2. **规则引擎、防投毒校验与并发调度测试 (`test_engine.py`)**：验证同商品重复调用幂等性、商家自定义目录 (`catalog`) 单价/库存驱动、**实付到手价（商品小计 + 运费，满 ¥99 包邮）排序**、缺货降级与非法数量钳制、**远程响应 Schema 防投毒校验与恶意负价节点熔断隔离**、营业时间校验拦截非营业时段预约、订单前缀路由与熔断故障转移、低信任节点拦截，以及未验真节点不饿死已验真半开探测节点；
+3. **API 端点与前端完整性集成测试 (`test_api.py`)**：使用隔离临时库与 FastAPI TestClient 全流程覆盖健康检查、带目录注册、排序检索、试调用、`POST /api/agents/{id}/verify` 实时 Manifest 验真与篡改检测、**`POST /api/agents/{id}/probe` 主动只读探测恢复与退避升级**、**`/api/cross-invoke` 拦截恶意负价**、Manifest 签名校验、信任历史曲线、一键生成 Partner Site B 跨站发现与调用、协作场景、SSR 首屏水合渲染及零 CDN / 零 emoji 图标检查。
 
 ---
 
-## 📚 评审与审计文档 (Documentation)
+## 评审与审计文档 (Documentation)
 
 - [JUDGES.md](JUDGES.md) — 评委快速通道（零配置演示路径、一键启动、实验复现）
 - [COVERAGE.md](COVERAGE.md) — 规格说明书逐条覆盖率审计报告（0 未完成项）
@@ -177,6 +182,6 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## ⚖️ 开源协议 (License)
+## 开源协议 (License)
 
 本项目遵循开放源码协议开源发布，代码可在符合比赛规则的前提下自由分发与研究。

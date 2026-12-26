@@ -3,7 +3,7 @@
 Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-open-agentic-web-2026/spec.md` (mirror in `SPEC.md`).
 Legend: ✅ Implemented | ⚠️ Partial | ❌ Missing
 
-> **Audit Result:** All gaps identified in the initial audit have been remediated and deepened (catalog pricing, tri-state circuit breaker with half-open recovery, live manifest re-verification, landed-cost & stock-aware comparison, operating-hours slot validation, order-prefix routing & failover, SSR first-paint hydration, zero-emoji inline SVG icon system), and verified by automated tests (`39/39` passing in `tests/`). Zero incomplete items remain.
+> **Audit Result:** All gaps identified in the initial audit have been remediated and deepened (catalog pricing, tri-state circuit breaker with exponential backoff & half-open recovery, merchant self-service canary probe, remote response schema poisoning guard, live manifest re-verification, landed-cost & stock-aware comparison, operating-hours slot validation, order-prefix routing & failover, SSR first-paint hydration, zero-emoji inline SVG icon system, isolated test DB), and verified by automated tests (`45/45` passing in `tests/`). Zero incomplete items remain.
 
 ## 1. Core Features
 
@@ -56,7 +56,7 @@ Legend: ✅ Implemented | ⚠️ Partial | ❌ Missing
 | Open-source license | ✅ | `LICENSE` |
 | One-command launch + 6 seed agents | ✅ | `app/main.py`, `app/seed.py` |
 | Local p50 < 300ms & no external CDN | ✅ | `tests/test_api.py` (`test_frontend_ui_completeness_and_zero_cdn`), `experiment.py` (114.0 ms p50, 213.4 ms p95) |
-| Automated `unittest` suite | ✅ | `tests/test_api.py`, `tests/test_engine.py`, `tests/test_trust.py` (39 tests passing) |
+| Automated `unittest` suite | ✅ | `tests/test_api.py`, `tests/test_engine.py`, `tests/test_trust.py` (45 tests passing, isolated temp DBs) |
 
 **Incomplete Items Remaining:** 0 (✅ 26 / 26 audited requirements implemented and verified).
 
@@ -95,3 +95,42 @@ Legend: ✅ Implemented | ⚠️ Partial | ❌ Missing
   - Giving the stronger baseline 4-way parallel `compare-price` eliminated the previous unfair sequential handicap: landed cost tied (`¥177.5` vs `¥177.5`) and `p50` speedup narrowed to `2.01×` (while reliability, unverified blocking, and `p95/p99` tail latency gains stayed decisive).
   - Seed merchants remain deterministic local rule-engine + catalog storefronts rather than live third-party ERPs.
   - No paid API calls (`$0.00`); `run.json` and `LICENSE` left intact.
+
+## 6. Improvement Round Record — 2026-12-26
+
+### Feature Deepening (Exponential Backoff, Schema Poisoning Guard & Self-Service Recovery Probe)
+- **Exponential-Backoff Tri-State Circuit Breaker** (`app/models.py`, `app/registry.py`, `app/manifest.py`, `app/main.py`): Resolved the #1 cost disclosed on 2026-12-23 by persisting `probe_failures` in SQLite (with safe `ALTER TABLE` migration for legacy databases) and doubling `effective_cooldown_sec` on each failed `half_open` probe (`base * 2^probe_failures`, capped at `16×`), exposing `probe_failures`, `effective_cooldown_sec`, `next_probe_at`, and `cooldown_remaining_sec` across the REST API, `/.well-known/agent-network.json`, SSR cards, Detail modal, and Trust Board.
+- **Remote Capability Response Schema & Anomaly Poisoning Guard** (`app/engine.py`, `app/main.py`): Added `validate_capability_result` wired into both `execute_agent_capability` (orchestration + direct invoke) and `POST /api/cross-invoke`, rejecting malformed, negative/zero/NaN/bool/extreme prices, `total != unit_price * quantity`, negative `shipping_fee`, inconsistent `landed_total`, unsupported currency, missing `order_id`, or short `confirmation_code` as invocation failures so compromised nodes cannot win `compare-price` and instead trip the circuit breaker.
+- **Merchant Self-Service Canary Recovery Probe (`POST /api/agents/{agent_id}/probe`)** (`app/engine.py`, `app/main.py`, `static/app.js`, `static/index.html`): Added `choose_probe_capability` (prefers read-only `stock.check` → `price.quote` → `order.status` → `appointment.book`) and an **"主动探测"** button in the Agent Detail drawer so merchants who fixed an outage can verify health and restore `closed` immediately without waiting out exponential backoff (failed probes escalate backoff honestly).
+- **Test Database Isolation & Automated Tests**: Expanded `39` → **`45` passing tests** (`tests/test_trust.py`, `tests/test_engine.py`, `tests/test_api.py`), adding exponential backoff + cap + reset, legacy SQLite migration, schema poisoning bad-case matrix, end-to-end negative-price rejection & circuit isolation, `POST /api/agents/{id}/probe`, and `/api/cross-invoke` poisoning guard. Isolated `TestAPIEndpoints` and `test_multi_agent_orchestration_price_comparison` onto `TemporaryDirectory` SQLite DBs so running tests never pollutes `data/agentbazaar.db` (cleaned leftover `shop-外站可验真测试店-2691` back to 6 clean seeds).
+
+### Controlled Experiment Upgrade (`experiment.py` → `experiment_results.json`)
+- **What changed**: Scaled workload **90 → 120 tasks** (40 per scenario) and ecosystem **11 → 12 real-HTTP/local agents** (added verified-manifest `ext-poison-06` serving HTTP 200 `ok: true` with bogus `¥-5` unit prices mid-run); expanded from 2 arms to a **3-arm controlled comparison & ablation** (`Stronger Baseline` vs `Ablation: AgentBazaar Fixed-Cooldown` vs `AgentBazaar Full: Exponential Backoff + Schema Guard`); added `poisoned_quotes_selected`, `schema_rejections`, `wasted_brownout_probes`, `wasted_poison_probes`, `backoff_max_multiplier`, and `avg_best_valid_landed_cny`. Fixed raw-dict error formatting in `sample_failures` and fixed `track-order`/`book-appointment` premature `half_open_probes` counting in `app/engine.py`.
+- **Before (2026-12-23: 90 tasks / 11 agents / 2-arm) → After (2026-12-26: 120 tasks / 12 agents / 3-arm ablation)**:
+  - Task Success Rate: `88.9% → 100.0%` (+11.1 pp) **→** `90.8% (109/120) → 100.0% fixed (120/120) → 100.0% exp-backoff (120/120)` (+9.2 pp; track +4, book +7)
+  - Invocation Error Rate: `33.5% → 4.3%` **→** `30.7% (83/270) → 5.7% fixed (16/280) → 4.3% exp-backoff (12/280)` (-26.4 pp vs baseline, -1.4 pp vs fixed)
+  - Degraded Node Hits: `50.0% → 6.7%` **→** `52.6% (142/270) → 8.2% fixed (23/280) → 6.4% exp-backoff (18/280)` (-46.2 pp vs baseline, -1.8 pp vs fixed)
+  - Unverified Node Hits: `32.0% → 0.0%` **→** `29.6% (80/270) → 0.0% fixed → 0.0% exp-backoff` (-29.6 pp)
+  - Poisoned Negative Quotes Selected: *(not tested)* **→** **`9` baseline → `0` fixed (6 rejected) → `0` exp-backoff (4 rejected)**
+  - Avg Best Valid Landed Cost: `¥177.5 vs ¥177.5` **→** **`¥201.2` valid baseline (poisoned raw avg `¥153.9`) → `¥185.7` fixed → `¥185.6` exp-backoff** (**¥15.6 cheaper**)
+  - Mean / p50 / p95 / p99 Latency: `315.7/230.8/875.8/879.5 → 136.5/114.6/287.2/287.4 ms` **→** `305.1/225.2/876.0/936.3 → 131.7/115.4/267.7/287.6 fixed → 131.1/119.2/267.6/288.0 ms exp-backoff` (**2.33× mean, 1.89× p50, 3.27× p95, 3.25× p99**)
+  - Half-Open Probes / Wasted (brownout + poison): `6 / 5` **→** **`11 / 8 (4+4)` fixed → `6 / 4 (2+2)` exp-backoff** (**-45.5% total probes, -50.0% wasted probes**, max backoff `4×`)
+  - Transient Auto-Recoveries: `1` **→** `1` fixed → **`0` exp-backoff** (disclosed below)
+
+### Design Fixes (Preserving Owner-Approved Warm-Cream & Forest-Green Theme)
+- **Fixed horizontally stretched SVG Trust & Latency charts** caught in `before-trust.png` (`preserveAspectRatio="none"` on `420×170` deformed circles into ovals and squashed axis numbers); calibrated to `viewBox="0 0 560 190"` with `preserveAspectRatio="xMidYMid meet"` and `aspect-ratio: 560 / 190` in CSS, restoring perfect circular markers and crisp undistorted monospace labels.
+- **Fixed floating viewport footer on shorter views** (`#cross-site`, `#settings`) via `min-height: 100dvh; display: flex; flex-direction: column;` on `body` and `margin-top: auto` on `.footer`.
+- **Fixed clipped NL placeholder & uneven idle column height in Playground** (`before-playground.png`), adding a 4-stage pipeline preview inside the empty timeline and equalizing `.result-card` minimum height.
+- **Fixed polluted homepage stats (`7` → clean `6/6`, avg `97`)** caused by unisolated API test writes into `data/agentbazaar.db`; refreshed `docs/screenshot-home.png` and verified all 5 views headlessly.
+- **Fixed hardcoded `http://localhost:8000` default** in Cross-Site discovery to dynamically initialize from `window.location.origin`, replaced `transition: all` with explicit properties to eliminate nav-pill transition flashes, and removed remaining emojis from `README.md` and `JUDGES.md`.
+- **Surfaced new controls** in the existing design language: **"主动探测"** (`#btn-probe-agent`), exponential backoff multiplier (`退避×2/×4`) & countdown (`下次探测 Xs`) in Detail modal & Trust Board, and `Schema 校验拦截` badge in Cross-Site invoke output.
+
+### Failures, Bugs Caught & Costs Disclosed
+- **Three real bugs caught & fixed this round**:
+  1. Leftover test row `shop-外站可验真测试店-2691` persisted in `data/agentbazaar.db` because `tests/test_api.py` and one `test_engine.py` test hit the live DB; isolated all tests onto temp directories and reset the live DB cleanly.
+  2. `app/engine.py` appended `half_open_probes_ord` / `half_open_probes_apt` during `verify_trust` before checking whether an invocation actually occurred, inflating reported probe counts (`34 / 49` instead of actual `6 / 11`). Fixed to record probes only upon actual invocation, and re-ran the full 120-task experiment.
+  3. Remote HTTP `price.quote` responses were previously trusted blindly without schema/sign validation, allowing HTTP 200 `unit_price: -5` payloads to win `compare-price`. Fixed via `validate_capability_result`.
+- **Honest trade-off / cost disclosures**:
+  - **Exponential backoff vs short-window recovery**: In the ~4.8s compare phase, exponential backoff (`0.8s → 1.6s → 3.2s`) halved wasted probes (`8 → 4`) and lowered error rate (`5.7% → 4.3%`), but missed recovering the transient node inside the short window (`0` vs fixed cooldown's `1`). Operators who know an outage ended can bypass backoff via `POST /api/agents/{id}/probe`.
+  - Seed merchants remain deterministic local rule-engine + catalog storefronts rather than live third-party ERPs.
+  - Zero paid API calls (`$0.00`); `run.json` and `LICENSE` left intact.
