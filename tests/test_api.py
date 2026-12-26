@@ -1,15 +1,26 @@
 """API integration tests for AgentBazaar endpoints using FastAPI TestClient."""
 
+import os
+import tempfile
 import unittest
 from fastapi.testclient import TestClient
-from app.main import app, registry
+import app.main as app_main
+from app.registry import AgentRegistry
 
 
 class TestAPIEndpoints(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = TestClient(app)
-        registry.reset_to_seeds()
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        cls._orig_registry = app_main.registry
+        cls.registry = AgentRegistry(db_path=os.path.join(cls._tmpdir.name, "api_test.db"))
+        app_main.registry = cls.registry
+        cls.client = TestClient(app_main.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        app_main.registry = cls._orig_registry
+        cls._tmpdir.cleanup()
 
     def test_health_check(self):
         """GET and HEAD /api/health must return 200 with status ok."""
@@ -390,6 +401,94 @@ class TestAPIEndpoints(unittest.TestCase):
         with open("static/app.js", encoding="utf-8") as f:
             js_text = f.read()
         self.assertEqual(pat.findall(js_text), [])
+
+    def test_probe_agent_endpoint_recovery_and_backoff(self):
+        """POST /api/agents/{id}/probe recovers healthy open node and backs off failing external node."""
+        # Trip circuit on shop-tea-001 in isolated test DB
+        for _ in range(3):
+            self.registry.record_invocation("shop-tea-001", ok=False, latency_ms=260)
+        self.assertEqual(self.registry.get_agent("shop-tea-001").circuit_state, "open")
+
+        res_rec = self.client.post("/api/agents/shop-tea-001/probe")
+        self.assertEqual(res_rec.status_code, 200)
+        pdata = res_rec.json()
+        self.assertTrue(pdata["ok"])
+        self.assertTrue(pdata["recovered"])
+        self.assertEqual(pdata["probe_capability"], "stock.check")
+        self.assertEqual(pdata["circuit_state_before"], "open")
+        self.assertEqual(pdata["circuit_state_after"], "closed")
+        self.assertEqual(pdata["probe_failures"], 0)
+
+        # Unreachable node probe increments probe_failures and doubles cooldown
+        res_bad = self.client.post(
+            "/api/agents",
+            json={
+                "name": "不可达探针节点",
+                "description": "probe backoff test",
+                "capabilities": ["price.quote"],
+                "endpoint": "http://127.0.0.1:59991/invoke",
+            },
+        )
+        bad_id = res_bad.json()["id"]
+        for _ in range(3):
+            self.registry.record_invocation(bad_id, ok=False, latency_ms=200)
+        before_cd = self.registry.get_agent(bad_id).effective_cooldown_sec
+        res_p2 = self.client.post(f"/api/agents/{bad_id}/probe")
+        self.assertEqual(res_p2.status_code, 200)
+        p2 = res_p2.json()
+        self.assertFalse(p2["ok"])
+        self.assertEqual(p2["probe_failures"], 1)
+        self.assertAlmostEqual(p2["cooldown_after_sec"], before_cd * 2, places=2)
+        self.assertEqual(self.client.post("/api/agents/nope-999/probe").status_code, 404)
+
+    def test_cross_invoke_rejects_poisoned_schema(self):
+        """POST /api/cross-invoke blocks poisoned negative-price response from remote node."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class BadPriceHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "agent_id": "ext-bad-price",
+                        "capability": "price.quote",
+                        "latency_ms": 12,
+                        "result": {"item": "龙井", "unit_price": -1, "quantity": 1, "total": -1},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BadPriceHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = self.client.post(
+                "/api/cross-invoke",
+                json={
+                    "endpoint": f"http://127.0.0.1:{port}/invoke",
+                    "agent_id": "ext-bad-price",
+                    "capability": "price.quote",
+                    "params": {"item": "龙井", "quantity": 1},
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertFalse(data["ok"])
+            self.assertTrue(data.get("schema_rejected"))
+            self.assertIn("Schema validation rejected", data["error"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

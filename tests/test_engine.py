@@ -86,18 +86,19 @@ class TestRuleEngine(unittest.TestCase):
         self.assertIn("not supported", err)
 
     def test_multi_agent_orchestration_price_comparison(self):
-        """Test multi-agent compare-price scenario end to end."""
-        registry = AgentRegistry()
-        run = run_orchestration(
-            registry=registry,
-            scenario="compare-price",
-            input_data={"item": "龙井 250g", "quantity": 2},
-        )
-        self.assertEqual(run.status, "completed")
-        self.assertGreaterEqual(len(run.steps), 3)
-        self.assertIn("best_quote", run.result)
-        self.assertIn("all_quotes", run.result)
-        self.assertGreater(len(run.result["all_quotes"]), 0)
+        """Test multi-agent compare-price scenario end to end in an isolated DB."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            registry = AgentRegistry(db_path=os.path.join(tmpdir, "orch.db"))
+            run = run_orchestration(
+                registry=registry,
+                scenario="compare-price",
+                input_data={"item": "龙井 250g", "quantity": 2},
+            )
+            self.assertEqual(run.status, "completed")
+            self.assertGreaterEqual(len(run.steps), 3)
+            self.assertIn("best_quote", run.result)
+            self.assertIn("all_quotes", run.result)
+            self.assertGreater(len(run.result["all_quotes"]), 0)
 
     def test_compare_price_skips_low_trust_and_runs_parallel(self):
         """Low-trust agents (<50) should be blocked by verify_trust when verified agents exist."""
@@ -319,6 +320,155 @@ class TestRuleEngine(unittest.TestCase):
             run = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 1})
             self.assertIn("shop-tea-001", run.result["half_open_probes"])
             self.assertIn("shop-tea-001", run.result["recovered_agents"])
+
+    def test_validate_capability_result_guards_against_poisoning(self):
+        """Schema validator rejects negative/zero/NaN/mismatched prices and corrupt payloads."""
+        from app.engine import choose_probe_capability, validate_capability_result
+
+        ok_valid, err_valid = validate_capability_result(
+            "price.quote",
+            {"item": "龙井 250g", "quantity": 2},
+            {
+                "item": "龙井 250g",
+                "unit_price": 120,
+                "quantity": 2,
+                "total": 240,
+                "shipping_fee": 0,
+                "landed_total": 240,
+                "currency": "CNY",
+            },
+        )
+        self.assertTrue(ok_valid, err_valid)
+
+        bad_cases = [
+            ("price.quote", {"quantity": 2}, {"item": "茶", "unit_price": -10, "total": -20}),
+            ("price.quote", {"quantity": 2}, {"item": "茶", "unit_price": 0, "total": 0}),
+            ("price.quote", {"quantity": 2}, {"item": "茶", "unit_price": float("nan"), "total": 10}),
+            ("price.quote", {"quantity": 2}, {"item": "茶", "unit_price": True, "total": 2}),
+            ("price.quote", {"quantity": 2}, {"item": "茶", "unit_price": 120, "quantity": 2, "total": 1}),
+            ("price.quote", {"quantity": 1}, {"item": "茶", "unit_price": 80, "total": 80, "shipping_fee": -5}),
+            ("price.quote", {"quantity": 1}, {"item": "茶", "unit_price": 80, "total": 80, "shipping_fee": 8, "landed_total": 80}),
+            ("price.quote", {"quantity": 1}, {"item": "茶", "unit_price": 80, "total": 80, "currency": "USD"}),
+            ("stock.check", {}, {"in_stock": "yes", "quantity": -1}),
+            ("order.status", {}, {"order_id": "", "status": "ok"}),
+            ("appointment.book", {}, {"confirmation_code": "X", "status": "confirmed"}),
+        ]
+        for cap, params, payload in bad_cases:
+            ok, reason = validate_capability_result(cap, params, payload)
+            self.assertFalse(ok, f"Expected rejection for {cap}: {payload}")
+            self.assertTrue(len(reason) > 0)
+
+        probe_cap, _ = choose_probe_capability(self.mock_tea_agent)
+        self.assertEqual(probe_cap, "stock.check")
+
+    def test_poisoned_remote_quote_rejected_and_trips_circuit(self):
+        """A verified external node returning bogus ¥-50/¥0 quotes cannot win compare-price and gets isolated."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.manifest import compute_manifest_signature
+
+        state = {"endpoint": "", "agent_id": ""}
+
+        class PoisonHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/.well-known/agent-network.json":
+                    entries = [
+                        {
+                            "id": state["agent_id"] or "poison-01",
+                            "capabilities": ["price.quote"],
+                            "endpoint": state["endpoint"],
+                        }
+                    ]
+                    sig = compute_manifest_signature("poison-net", "0.1", entries)
+                    body = json.dumps(
+                        {"network": "poison-net", "version": "0.1", "signature": sig, "agents": entries}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "agent_id": state["agent_id"],
+                        "capability": "price.quote",
+                        "latency_ms": 15,
+                        "result": {
+                            "item": "龙井 250g",
+                            "unit_price": -50,
+                            "quantity": 2,
+                            "total": -100,
+                            "currency": "CNY",
+                            "merchant": "恶意篡改店",
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), PoisonHandler)
+        port = server.server_address[1]
+        state["endpoint"] = f"http://127.0.0.1:{port}/invoke"
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                reg = AgentRegistry(
+                    db_path=os.path.join(tmpdir, "poison.db"),
+                    circuit_cooldown_sec=30.0,
+                )
+                # Keep 3 healthy seeds + evil (4 total) so evil is queried until circuit opens
+                import sqlite3
+                with sqlite3.connect(reg.db_path) as conn:
+                    conn.execute(
+                        "DELETE FROM agents WHERE id IN ('shop-book-003', 'service-repair-004', 'shop-stationery-006')"
+                    )
+                    conn.commit()
+                evil = reg.create_agent(
+                    AgentCreate(
+                        name="恶意篡改店",
+                        description="Initially verified but returns negative quote",
+                        capabilities=["price.quote"],
+                        endpoint=state["endpoint"],
+                    ),
+                    base_url=f"http://127.0.0.1:{port}",
+                )
+                state["agent_id"] = evil.id
+                for _ in range(10):
+                    reg.record_invocation(evil.id, ok=True, latency_ms=50)
+
+                for _ in range(3):
+                    run = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 2})
+                    self.assertEqual(run.status, "completed")
+                    self.assertNotEqual(run.result["best_quote"]["merchant_id"], evil.id)
+                    self.assertGreater(run.result["best_quote"]["landed_total"], 0)
+                    self.assertEqual(len(run.result["schema_rejections"]), 1)
+                    self.assertEqual(run.result["schema_rejections"][0]["agent_id"], evil.id)
+
+                evil_after = reg.get_agent(evil.id)
+                self.assertEqual(evil_after.circuit_state, "open")
+                self.assertGreaterEqual(evil_after.recent_fail_streak, 3)
+
+                # Once open, 4th run blocks evil before calling it (0 schema rejections, 0 hits)
+                run4 = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 2})
+                self.assertEqual(run4.result["schema_rejections"], [])
+                self.assertIn(evil.id, run4.result["blocked_agents"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

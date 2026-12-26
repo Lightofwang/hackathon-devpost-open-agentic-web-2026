@@ -237,6 +237,91 @@ class TestTrustScore(unittest.TestCase):
             self.assertIsNotNone(updated.verified_at)
             self.assertEqual(updated.trust_score, before.trust_score - (before.trust_breakdown.verifiable - 8))
 
+    def test_circuit_breaker_exponential_backoff_and_cap(self):
+        """Repeated failed half_open probes double cooldown up to max cap, then reset on recovery."""
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, "backoff.db"),
+                circuit_cooldown_sec=0.06,
+                circuit_max_cooldown_sec=0.24,
+                circuit_backoff_factor=2.0,
+            )
+            for _ in range(3):
+                reg.record_invocation("shop-tea-001", ok=False, latency_ms=260)
+            s0 = reg.get_agent("shop-tea-001")
+            self.assertEqual(s0.circuit_state, "open")
+            self.assertEqual(s0.probe_failures, 0)
+            self.assertAlmostEqual(s0.effective_cooldown_sec, 0.06, places=2)
+            self.assertIsNotNone(s0.next_probe_at)
+            self.assertGreater(s0.cooldown_remaining_sec, 0.0)
+
+            _time.sleep(0.08)
+            self.assertEqual(reg.get_agent("shop-tea-001").circuit_state, "half_open")
+
+            # Failed probe #1 -> cooldown doubles to 0.12s
+            reg.record_invocation("shop-tea-001", ok=False, latency_ms=300, was_probe=True)
+            s1 = reg.get_agent("shop-tea-001")
+            self.assertEqual(s1.circuit_state, "open")
+            self.assertEqual(s1.probe_failures, 1)
+            self.assertAlmostEqual(s1.effective_cooldown_sec, 0.12, places=2)
+
+            # Failed probe #2 -> cooldown doubles to 0.24s (cap)
+            reg.record_invocation("shop-tea-001", ok=False, latency_ms=310, was_probe=True)
+            s2 = reg.get_agent("shop-tea-001")
+            self.assertEqual(s2.probe_failures, 2)
+            self.assertAlmostEqual(s2.effective_cooldown_sec, 0.24, places=2)
+
+            # Failed probe #3 -> remains capped at 0.24s
+            reg.record_invocation("shop-tea-001", ok=False, latency_ms=320, was_probe=True)
+            s3 = reg.get_agent("shop-tea-001")
+            self.assertEqual(s3.probe_failures, 3)
+            self.assertAlmostEqual(s3.effective_cooldown_sec, 0.24, places=2)
+
+            # Recovery clears streak, probe_failures, and resets cooldown to base
+            reg.record_invocation("shop-tea-001", ok=True, latency_ms=120, was_probe=True)
+            rec = reg.get_agent("shop-tea-001")
+            self.assertEqual(rec.circuit_state, "closed")
+            self.assertEqual(rec.probe_failures, 0)
+            self.assertEqual(rec.recent_fail_streak, 0)
+            self.assertAlmostEqual(rec.effective_cooldown_sec, 0.06, places=2)
+            self.assertIsNone(rec.next_probe_at)
+
+    def test_legacy_sqlite_migration_adds_probe_failures(self):
+        """Opening a legacy DB missing probe_failures migrates safely with default 0."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy.db")
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE agents (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        capabilities TEXT NOT NULL,
+                        endpoint TEXT NOT NULL,
+                        price_range TEXT NOT NULL,
+                        hours TEXT NOT NULL,
+                        trust_score INTEGER NOT NULL,
+                        verifiable_score INTEGER NOT NULL,
+                        success_rate_score INTEGER NOT NULL,
+                        latency_score INTEGER NOT NULL,
+                        calls_total INTEGER NOT NULL,
+                        calls_ok INTEGER NOT NULL,
+                        p50_latency_ms INTEGER NOT NULL,
+                        latencies TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.commit()
+            reg = AgentRegistry(db_path=db_path)
+            agents = reg.list_agents()
+            self.assertGreaterEqual(len(agents), 6)
+            self.assertEqual(agents[0].probe_failures, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

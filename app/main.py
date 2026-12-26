@@ -12,7 +12,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.engine import execute_agent_capability, run_orchestration
+from app.engine import (
+    choose_probe_capability,
+    execute_agent_capability,
+    run_orchestration,
+    validate_capability_result,
+)
 from app.manifest import (
     evaluate_source_verifiability,
     fetch_and_discover,
@@ -126,6 +131,10 @@ def _serialize_agent(agent: Agent, history: Optional[list] = None) -> Dict[str, 
         "recent_fail_streak": agent.recent_fail_streak,
         "circuit_open": agent.circuit_open,
         "circuit_state": agent.circuit_state,
+        "probe_failures": agent.probe_failures,
+        "effective_cooldown_sec": agent.effective_cooldown_sec,
+        "next_probe_at": agent.next_probe_at,
+        "cooldown_remaining_sec": agent.cooldown_remaining_sec,
         "last_failure_at": agent.last_failure_at,
         "verify_reason": agent.verify_reason,
         "verified_at": agent.verified_at,
@@ -212,6 +221,48 @@ def verify_agent_source(agent_id: str, request: Request):
     }
 
 
+@app.post("/api/agents/{agent_id}/probe")
+def probe_agent_recovery(agent_id: str):
+    """Run a single safe canary probe to test recovery and clear/advance circuit backoff."""
+    agent = registry.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+
+    state_before = agent.circuit_state
+    trust_before = agent.trust_score
+    cooldown_before = agent.effective_cooldown_sec
+    probe_cap, probe_params = choose_probe_capability(agent)
+
+    ok, latency_ms, result, err = execute_agent_capability(
+        agent=agent, capability=probe_cap, params=probe_params
+    )
+    was_circuit_probe = state_before in ("open", "half_open")
+    updated = registry.record_invocation(
+        agent_id=agent_id,
+        ok=ok,
+        latency_ms=latency_ms,
+        was_probe=was_circuit_probe,
+    )
+    return {
+        "ok": ok,
+        "agent_id": agent_id,
+        "probe_capability": probe_cap,
+        "probe_params": probe_params,
+        "latency_ms": latency_ms,
+        "circuit_state_before": state_before,
+        "circuit_state_after": updated.circuit_state,
+        "cooldown_before_sec": cooldown_before,
+        "cooldown_after_sec": updated.effective_cooldown_sec,
+        "probe_failures": updated.probe_failures,
+        "trust_score_before": trust_before,
+        "trust_score_after": updated.trust_score,
+        "recovered": state_before in ("open", "half_open") and updated.circuit_state == "closed",
+        "result": result,
+        "error": err,
+        "agent": _serialize_agent(updated),
+    }
+
+
 @app.get("/api/trust-history")
 def get_trust_history(limit: int = Query(15, ge=2, le=50)):
     """Return historical invocation/trust trajectories for all registered agents."""
@@ -229,7 +280,10 @@ def invoke_agent(agent_id: str, payload: InvokeRequest):
     )
 
     # Record invocation and update trust stats
-    registry.record_invocation(agent_id=agent_id, ok=ok, latency_ms=latency_ms)
+    was_circuit_probe = agent.circuit_state == "half_open"
+    registry.record_invocation(
+        agent_id=agent_id, ok=ok, latency_ms=latency_ms, was_probe=was_circuit_probe
+    )
 
     return {
         "agent_id": agent_id,
@@ -314,13 +368,23 @@ def cross_invoke_agent(payload: CrossInvokeRequest):
                 "error": err,
             }
 
-    return invoke_remote_endpoint(
+    remote_res = invoke_remote_endpoint(
         endpoint=payload.endpoint,
         capability=payload.capability,
         params=payload.params,
         agent_id=payload.agent_id,
         source_site=payload.source_site,
     )
+    if remote_res.get("ok"):
+        valid, schema_err = validate_capability_result(
+            payload.capability, payload.params, remote_res.get("result")
+        )
+        if not valid:
+            remote_res["ok"] = False
+            remote_res["result"] = None
+            remote_res["error"] = f"Schema validation rejected: {schema_err}"
+            remote_res["schema_rejected"] = True
+    return remote_res
 
 
 @app.post("/api/demo-partner", status_code=status.HTTP_201_CREATED)
@@ -461,7 +525,8 @@ def _render_ssr_agent_cards(agents: list) -> str:
         caps = "".join(f'<span class="cap-badge">{html.escape(c)}</span>' for c in a.capabilities)
         status_badge = ""
         if a.circuit_state == "open":
-            status_badge = '<span class="badge badge-danger"><svg class="icon-svg" aria-hidden="true"><use href="#icon-shield-alert"/></svg>熔断隔离</span>'
+            backoff_lbl = f" 退避×{2 ** a.probe_failures}" if a.probe_failures > 0 else ""
+            status_badge = f'<span class="badge badge-danger"><svg class="icon-svg" aria-hidden="true"><use href="#icon-shield-alert"/></svg>熔断隔离{backoff_lbl}</span>'
         elif a.circuit_state == "half_open":
             status_badge = '<span class="badge badge-warning"><svg class="icon-svg" aria-hidden="true"><use href="#icon-refresh"/></svg>半开探测</span>'
         elif a.trust_breakdown.verifiable < 15:

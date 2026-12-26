@@ -36,6 +36,10 @@ class Agent(BaseModel):
     circuit_open: bool = False
     last_failure_at: Optional[str] = None
     circuit_state: str = "closed"  # "closed", "open", "half_open"
+    probe_failures: int = 0
+    effective_cooldown_sec: float = 60.0
+    next_probe_at: Optional[str] = None
+    cooldown_remaining_sec: float = 0.0
     verify_reason: str = "verified_local_manifest"
     verified_at: Optional[str] = None
 

@@ -3,11 +3,117 @@
 import concurrent.futures
 import datetime
 import hashlib
+import math
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from app.manifest import invoke_remote_endpoint
 from app.models import Agent, CatalogItem, Run, RunStep
+
+
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(val)
+
+
+def validate_capability_result(
+    capability: str, params: Dict[str, Any], result: Any
+) -> Tuple[bool, str]:
+    """Validate remote capability response schema & sanity against poisoning/corruption.
+
+    Returns (is_valid, error_reason).
+    """
+    if not isinstance(result, dict):
+        return False, "response payload is not a JSON object"
+
+    if capability == "price.quote":
+        unit_price = result.get("unit_price")
+        total = result.get("total")
+        if not _is_finite_number(unit_price) or unit_price <= 0:
+            return False, f"invalid unit_price ({unit_price!r}); must be > 0"
+        if not _is_finite_number(total) or total <= 0:
+            return False, f"invalid total ({total!r}); must be > 0"
+        if unit_price > 1_000_000 or total > 100_000_000:
+            return False, f"anomalous extreme price ({unit_price!r}/{total!r})"
+
+        raw_qty = result.get("quantity", params.get("quantity", 1))
+        try:
+            qty = max(1, min(1000, int(raw_qty)))
+        except (TypeError, ValueError):
+            qty = 1
+        expected_total = unit_price * qty
+        if abs(total - expected_total) > max(1.0, expected_total * 0.05):
+            return (
+                False,
+                f"total mismatch ({total} != unit_price {unit_price} * qty {qty})",
+            )
+
+        shipping = result.get("shipping_fee")
+        if shipping is not None and (not _is_finite_number(shipping) or shipping < 0):
+            return False, f"invalid shipping_fee ({shipping!r}); must be >= 0"
+
+        landed = result.get("landed_total")
+        if landed is not None:
+            if not _is_finite_number(landed) or landed < total:
+                return False, f"invalid landed_total ({landed!r} < total {total})"
+            if shipping is not None and abs(landed - (total + shipping)) > 1.0:
+                return False, f"landed_total mismatch ({landed} != {total} + {shipping})"
+
+        currency = result.get("currency")
+        if currency is not None and str(currency).upper() not in ("CNY", "RMB", "¥"):
+            return False, f"unsupported currency ({currency!r}); expected CNY"
+
+        if not str(result.get("item") or "").strip():
+            return False, "missing item name in quote"
+        return True, ""
+
+    if capability == "stock.check":
+        qty = result.get("quantity", result.get("stock_qty"))
+        if qty is not None and (not _is_finite_number(qty) or qty < 0):
+            return False, f"invalid stock quantity ({qty!r})"
+        in_stock = result.get("in_stock")
+        if in_stock is not None and not isinstance(in_stock, bool):
+            return False, f"invalid in_stock flag ({in_stock!r})"
+        return True, ""
+
+    if capability == "order.status":
+        if not str(result.get("order_id") or "").strip():
+            return False, "missing order_id in order.status response"
+        if not str(result.get("status") or result.get("status_text") or "").strip():
+            return False, "missing status/status_text in order.status response"
+        return True, ""
+
+    if capability == "appointment.book":
+        code = str(result.get("confirmation_code") or "").strip()
+        if len(code) < 4:
+            return False, f"missing or invalid confirmation_code ({code!r})"
+        st = result.get("status")
+        if st is not None and str(st).lower() not in ("confirmed", "ok", "booked"):
+            return False, f"unexpected appointment status ({st!r})"
+        return True, ""
+
+    return True, ""
+
+
+def choose_probe_capability(agent: Agent) -> Tuple[str, Dict[str, Any]]:
+    """Select the safest read-only capability and parameters for a health canary probe."""
+    caps = list(agent.capabilities or [])
+    if "stock.check" in caps:
+        item = agent.catalog[0].item if getattr(agent, "catalog", None) else "龙井 250g"
+        return "stock.check", {"item": item}
+    if "price.quote" in caps:
+        item = agent.catalog[0].item if getattr(agent, "catalog", None) else "龙井 250g"
+        return "price.quote", {"item": item, "quantity": 1}
+    if "order.status" in caps:
+        return "order.status", {"order_id": "ORD-PROBE-0001"}
+    if "appointment.book" in caps:
+        return "appointment.book", {
+            "service": "健康探测",
+            "slot": "明日 14:00",
+            "customer_name": "ProbeCheck",
+        }
+    return (caps[0] if caps else "price.quote"), {"item": "龙井 250g", "quantity": 1}
 
 
 # Curated merchant catalog prices for high realism
@@ -165,12 +271,20 @@ def execute_agent_capability(
             params=params,
             agent_id=agent.id,
         )
-        return (
-            bool(remote_res.get("ok")),
-            int(remote_res.get("latency_ms", 0)),
-            remote_res.get("result"),
-            remote_res.get("error"),
-        )
+        ok = bool(remote_res.get("ok"))
+        lat = int(remote_res.get("latency_ms", 0))
+        res_payload = remote_res.get("result")
+        err_msg = remote_res.get("error")
+        if ok:
+            valid, schema_err = validate_capability_result(capability, params, res_payload)
+            if not valid:
+                return (
+                    False,
+                    lat,
+                    None,
+                    f"Schema validation rejected: {schema_err}",
+                )
+        return (ok, lat, res_payload, err_msg)
 
     try:
         if capability == "price.quote":
@@ -415,6 +529,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         quotes = []
         parallel_results = []
         recovered_agents: List[str] = []
+        schema_rejections: List[Dict[str, str]] = []
         if invoke_targets:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(invoke_targets)) as pool:
                 future_map = {
@@ -433,9 +548,11 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
 
         for ag, ok, lat, res, err in parallel_results:
             was_probe = ag.id in half_open_probes
-            registry.record_invocation(ag.id, ok, lat)
+            registry.record_invocation(ag.id, ok, lat, was_probe=was_probe)
             if was_probe and ok:
                 recovered_agents.append(ag.id)
+            if not ok and isinstance(err, str) and err.startswith("Schema validation rejected:"):
+                schema_rejections.append({"agent_id": ag.id, "reason": err})
             if ok and isinstance(res, dict):
                 if "source_site" not in res:
                     res["source_site"] = "local-agentbazaar"
@@ -451,7 +568,13 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     agent_id=ag.id,
                     action="invoke_quote",
                     status="success" if ok else "failed",
-                    detail=res if ok else {"error": err, "was_probe": was_probe},
+                    detail=res if ok else {
+                        "error": err,
+                        "was_probe": was_probe,
+                        "schema_rejected": bool(
+                            isinstance(err, str) and err.startswith("Schema validation rejected:")
+                        ),
+                    },
                     latency_ms=lat,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
@@ -502,6 +625,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     "all_out_of_stock": all_out_of_stock,
                     "half_open_probes": half_open_probes,
                     "recovered_agents": recovered_agents,
+                    "schema_rejections": schema_rejections,
                     "blocked_agents": blocked_agents,
                 },
                 latency_ms=5,
@@ -521,6 +645,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             "all_out_of_stock": all_out_of_stock,
             "half_open_probes": half_open_probes,
             "recovered_agents": recovered_agents,
+            "schema_rejections": schema_rejections,
             "blocked_agents": blocked_agents,
             "summary": f"比价完成！最低到手价为 ¥{best_landed}（商品 ¥{best['total']} + 运费 ¥{best_shipping}，来自 {best['merchant']}）"
             if best
@@ -564,9 +689,15 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         # Step 2 & 3: Trust gate + failover invocation across trusted candidates
         res = None
         chosen_agent: Optional[Agent] = None
-        trusted_order_agents: List[Agent] = []
+        trusted_order_agents: List[Tuple[Agent, bool]] = []
+        half_open_probes_ord: List[str] = []
+        recovered_ord: List[str] = []
+        schema_rejections_ord: List[Dict[str, str]] = []
         for ag in agents:
             gate_ok, gate_reason, is_probe = _evaluate_trust_gate(ag)
+            if is_probe and len(half_open_probes_ord) >= 1:
+                gate_ok = False
+                gate_reason = "本轮半开探测配额已满，暂缓探测"
             steps.append(
                 RunStep(
                     step=step_num,
@@ -582,7 +713,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                         "trust_score": ag.trust_score,
                         "circuit_open": ag.circuit_open,
                         "circuit_state": getattr(ag, "circuit_state", "closed"),
-                        "is_probe": is_probe,
+                        "is_probe": is_probe and gate_ok,
                     },
                     latency_ms=6,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -590,20 +721,26 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             )
             step_num += 1
             if gate_ok:
-                trusted_order_agents.append(ag)
+                if is_probe:
+                    half_open_probes_ord.append(ag.id)
+                trusted_order_agents.append((ag, is_probe))
 
-        for ag in trusted_order_agents:
+        for ag, was_probe in trusted_order_agents:
             ok, lat, cand_res, err = execute_agent_capability(
                 ag, "order.status", {"order_id": order_id}
             )
-            registry.record_invocation(ag.id, ok, lat)
+            registry.record_invocation(ag.id, ok, lat, was_probe=was_probe)
+            if was_probe and ok:
+                recovered_ord.append(ag.id)
+            if not ok and isinstance(err, str) and err.startswith("Schema validation rejected:"):
+                schema_rejections_ord.append({"agent_id": ag.id, "reason": err})
             steps.append(
                 RunStep(
                     step=step_num,
                     agent_id=ag.id,
                     action="query_status",
                     status="success" if ok else "failed",
-                    detail=cand_res if ok else {"error": err},
+                    detail=cand_res if ok else {"error": err, "was_probe": was_probe},
                     latency_ms=lat,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
@@ -623,8 +760,9 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             ]
             if aux_agents:
                 aux = aux_agents[0]
+                aux_is_probe = getattr(aux, "circuit_state", "closed") == "half_open"
                 ok_s, lat_s, res_s, _ = execute_agent_capability(aux, "stock.check", {"item": "订单配套礼品"})
-                registry.record_invocation(aux.id, ok_s, lat_s)
+                registry.record_invocation(aux.id, ok_s, lat_s, was_probe=aux_is_probe)
                 steps.append(
                     RunStep(
                         step=step_num,
@@ -645,10 +783,19 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 "scenario": "track-order",
                 "order_id": order_id,
                 "tracking_info": res,
+                "half_open_probes": half_open_probes_ord,
+                "recovered_agents": recovered_ord,
+                "schema_rejections": schema_rejections_ord,
                 "summary": f"订单 {order_id} 状态：{res['status_text']}（当前位于：{res['current_location']}）",
             }
         else:
-            final_result = {"scenario": "track-order", "error": "未找到可通过信任校验并响应的物流追踪智能体"}
+            final_result = {
+                "scenario": "track-order",
+                "half_open_probes": half_open_probes_ord,
+                "recovered_agents": recovered_ord,
+                "schema_rejections": schema_rejections_ord,
+                "error": "未找到可通过信任校验并响应的物流追踪智能体",
+            }
 
     elif scenario == "book-appointment":
         merchant_id = input_data.get("merchant_id")
@@ -687,9 +834,15 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
 
         booked_res = None
         last_err = None
+        half_open_probes_apt: List[str] = []
+        recovered_apt: List[str] = []
+        schema_rejections_apt: List[Dict[str, str]] = []
         for cand in candidates:
             # Step 2: Verify Trust Gate
             gate_ok, gate_reason, is_probe = _evaluate_trust_gate(cand)
+            if is_probe and len(half_open_probes_apt) >= 1:
+                gate_ok = False
+                gate_reason = "本轮半开探测配额已满，暂缓探测"
             steps.append(
                 RunStep(
                     step=step_num,
@@ -705,7 +858,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                         "trust_score": cand.trust_score,
                         "circuit_open": cand.circuit_open,
                         "circuit_state": getattr(cand, "circuit_state", "closed"),
-                        "is_probe": is_probe,
+                        "is_probe": is_probe and gate_ok,
                     },
                     latency_ms=7,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -715,6 +868,8 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             if not gate_ok:
                 last_err = gate_reason
                 continue
+            if is_probe:
+                half_open_probes_apt.append(cand.id)
 
             # Step 3: Real Operating-Hours Slot Validation
             hours_ok, hours_msg = _is_slot_within_hours(slot, cand.hours)
@@ -753,7 +908,11 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     "contact": contact,
                 },
             )
-            registry.record_invocation(cand.id, ok, lat)
+            registry.record_invocation(cand.id, ok, lat, was_probe=is_probe)
+            if is_probe and ok:
+                recovered_apt.append(cand.id)
+            if not ok and isinstance(err, str) and err.startswith("Schema validation rejected:"):
+                schema_rejections_apt.append({"agent_id": cand.id, "reason": err})
 
             steps.append(
                 RunStep(
@@ -761,7 +920,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     agent_id=cand.id,
                     action="confirm_booking",
                     status="success" if ok else "failed",
-                    detail=res if ok else {"error": err},
+                    detail=res if ok else {"error": err, "was_probe": is_probe},
                     latency_ms=lat,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
@@ -777,11 +936,17 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 "scenario": "book-appointment",
                 "appointment": booked_res,
                 "confirmation_code": booked_res["confirmation_code"],
+                "half_open_probes": half_open_probes_apt,
+                "recovered_agents": recovered_apt,
+                "schema_rejections": schema_rejections_apt,
                 "summary": f"预约成功！确认码：{booked_res['confirmation_code']}，服务时间：{slot}",
             }
         else:
             final_result = {
                 "scenario": "book-appointment",
+                "half_open_probes": half_open_probes_apt,
+                "recovered_agents": recovered_apt,
+                "schema_rejections": schema_rejections_apt,
                 "error": last_err or "未找到符合时段与信任要求的商家智能体",
             }
 

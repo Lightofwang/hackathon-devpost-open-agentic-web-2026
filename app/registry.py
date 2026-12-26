@@ -60,37 +60,78 @@ def calculate_trust_score(
 
 
 class AgentRegistry:
-    def __init__(self, db_path: str = DEFAULT_DB_PATH, circuit_cooldown_sec: float = 60.0):
+    def __init__(
+        self,
+        db_path: str = DEFAULT_DB_PATH,
+        circuit_cooldown_sec: float = 60.0,
+        circuit_max_cooldown_sec: Optional[float] = None,
+        circuit_backoff_factor: float = 2.0,
+    ):
         self.db_path = db_path
-        self.circuit_cooldown_sec = float(circuit_cooldown_sec)
+        self.circuit_cooldown_sec = max(0.01, float(circuit_cooldown_sec))
+        self.circuit_backoff_factor = max(1.0, float(circuit_backoff_factor))
+        if circuit_max_cooldown_sec is None:
+            self.circuit_max_cooldown_sec = self.circuit_cooldown_sec * 16.0
+        else:
+            self.circuit_max_cooldown_sec = max(
+                self.circuit_cooldown_sec, float(circuit_max_cooldown_sec)
+            )
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self.init_db()
 
-    def _compute_circuit_state(
-        self, recent_fail_streak: int, last_failure_at: Optional[str]
-    ) -> str:
-        """Compute tri-state circuit breaker status: closed, open, or half_open.
+    def _effective_cooldown(self, probe_failures: int) -> float:
+        """Exponential backoff cooldown scaled by consecutive failed half_open probes."""
+        exp = max(0, int(probe_failures))
+        if self.circuit_backoff_factor <= 1.0 or exp == 0:
+            return self.circuit_cooldown_sec
+        return min(
+            self.circuit_max_cooldown_sec,
+            self.circuit_cooldown_sec * (self.circuit_backoff_factor ** exp),
+        )
 
+    def _compute_circuit_metadata(
+        self,
+        recent_fail_streak: int,
+        last_failure_at: Optional[str],
+        probe_failures: int = 0,
+    ) -> Tuple[str, float, Optional[str], float]:
+        """Compute tri-state circuit breaker status with exponential backoff metadata.
+
+        Returns (circuit_state, effective_cooldown_sec, next_probe_at_iso, cooldown_remaining_sec).
         - streak < 2: closed
-        - streak == 2: closed (recency-penalized) during cooldown, then half_open canary probe so
-          transient 2-failure blips cannot permanently starve a verified node behind healthy peers.
-        - streak >= 3: open (isolated) during cooldown, then half_open canary probe.
+        - streak == 2: closed (recency-penalized) during base cooldown, then half_open canary probe
+        - streak >= 3: open (isolated) during exponential-backoff cooldown, then half_open probe
         """
+        eff_cd = self._effective_cooldown(probe_failures if recent_fail_streak >= 3 else 0)
         if recent_fail_streak < 2:
-            return "closed"
+            return "closed", self.circuit_cooldown_sec, None, 0.0
         if not last_failure_at:
-            return "open" if recent_fail_streak >= 3 else "closed"
+            return ("open" if recent_fail_streak >= 3 else "closed"), eff_cd, None, 0.0
         try:
             raw_ts = last_failure_at.replace("Z", "+00:00")
             fail_dt = datetime.datetime.fromisoformat(raw_ts)
             if fail_dt.tzinfo is None:
                 fail_dt = fail_dt.replace(tzinfo=datetime.timezone.utc)
-            elapsed = (datetime.datetime.now(datetime.timezone.utc) - fail_dt).total_seconds()
-            if elapsed >= self.circuit_cooldown_sec:
-                return "half_open"
+            next_probe_dt = fail_dt + datetime.timedelta(seconds=eff_cd)
+            now_dt = datetime.datetime.now(datetime.timezone.utc)
+            remaining = max(0.0, (next_probe_dt - now_dt).total_seconds())
+            if remaining <= 0.0:
+                return "half_open", eff_cd, next_probe_dt.isoformat(), 0.0
+            state = "open" if recent_fail_streak >= 3 else "closed"
+            return state, eff_cd, next_probe_dt.isoformat(), round(remaining, 2)
         except ValueError:
-            return "open" if recent_fail_streak >= 3 else "closed"
-        return "open" if recent_fail_streak >= 3 else "closed"
+            return ("open" if recent_fail_streak >= 3 else "closed"), eff_cd, None, 0.0
+
+    def _compute_circuit_state(
+        self,
+        recent_fail_streak: int,
+        last_failure_at: Optional[str],
+        probe_failures: int = 0,
+    ) -> str:
+        state, _, _, _ = self._compute_circuit_metadata(
+            recent_fail_streak, last_failure_at, probe_failures
+        )
+        return state
 
     @contextlib.contextmanager
     def _conn(self):
@@ -124,6 +165,7 @@ class AgentRegistry:
                     catalog TEXT NOT NULL DEFAULT '[]',
                     recent_fail_streak INTEGER NOT NULL DEFAULT 0,
                     last_failure_at TEXT,
+                    probe_failures INTEGER NOT NULL DEFAULT 0,
                     verify_reason TEXT NOT NULL DEFAULT 'verified_local_manifest',
                     verified_at TEXT
                 )
@@ -141,6 +183,10 @@ class AgentRegistry:
                 )
             if "last_failure_at" not in existing_cols:
                 conn.execute("ALTER TABLE agents ADD COLUMN last_failure_at TEXT")
+            if "probe_failures" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE agents ADD COLUMN probe_failures INTEGER NOT NULL DEFAULT 0"
+                )
             if "verify_reason" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE agents ADD COLUMN verify_reason TEXT NOT NULL DEFAULT 'verified_local_manifest'"
@@ -266,7 +312,10 @@ class AgentRegistry:
         keys = set(row.keys())
         streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in keys else 0
         last_failure_at = row["last_failure_at"] if "last_failure_at" in keys else None
-        circuit_state = self._compute_circuit_state(streak, last_failure_at)
+        probe_failures = int(row["probe_failures"]) if "probe_failures" in keys else 0
+        circuit_state, eff_cd, next_probe_at, cd_remaining = self._compute_circuit_metadata(
+            streak, last_failure_at, probe_failures
+        )
         verify_reason = (
             row["verify_reason"]
             if "verify_reason" in keys and row["verify_reason"]
@@ -296,6 +345,10 @@ class AgentRegistry:
             circuit_open=(circuit_state == "open"),
             last_failure_at=last_failure_at,
             circuit_state=circuit_state,
+            probe_failures=probe_failures,
+            effective_cooldown_sec=round(eff_cd, 2),
+            next_probe_at=next_probe_at,
+            cooldown_remaining_sec=cd_remaining,
             verify_reason=verify_reason,
             verified_at=verified_at,
         )
@@ -457,13 +510,16 @@ class AgentRegistry:
             conn.commit()
         return self.get_agent(agent_id)
 
-    def record_invocation(self, agent_id: str, ok: bool, latency_ms: int) -> Optional[Agent]:
+    def record_invocation(
+        self, agent_id: str, ok: bool, latency_ms: int, was_probe: bool = False
+    ) -> Optional[Agent]:
         with self._conn() as conn:
             cursor = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
             row = cursor.fetchone()
             if not row:
                 return None
 
+            row_keys = set(row.keys())
             calls_total = row["calls_total"] + 1
             calls_ok = row["calls_ok"] + (1 if ok else 0)
             latencies = json.loads(row["latencies"])
@@ -473,8 +529,15 @@ class AgentRegistry:
 
             p50_latency_ms = int(statistics.median(latencies))
             verifiable = row["verifiable_score"]
-            prev_streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row.keys() else 0
+            prev_streak = int(row["recent_fail_streak"]) if "recent_fail_streak" in row_keys else 0
+            prev_probe_failures = int(row["probe_failures"]) if "probe_failures" in row_keys else 0
             recent_fail_streak = 0 if ok else (prev_streak + 1)
+            if ok:
+                probe_failures = 0
+            elif was_probe:
+                probe_failures = prev_probe_failures + 1
+            else:
+                probe_failures = prev_probe_failures
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             last_failure_at = None if ok else now_iso
 
@@ -498,7 +561,8 @@ class AgentRegistry:
                     latency_score = ?,
                     latencies = ?,
                     recent_fail_streak = ?,
-                    last_failure_at = ?
+                    last_failure_at = ?,
+                    probe_failures = ?
                 WHERE id = ?
                 """,
                 (
@@ -512,6 +576,7 @@ class AgentRegistry:
                     json.dumps(latencies),
                     recent_fail_streak,
                     last_failure_at,
+                    probe_failures,
                     agent_id,
                 ),
             )
