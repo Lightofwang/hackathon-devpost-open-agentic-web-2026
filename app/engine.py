@@ -722,10 +722,15 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             step_num += 1
             if gate_ok:
                 if is_probe:
-                    half_open_probes_ord.append(ag.id)
-                trusted_order_agents.append((ag, is_probe))
+                    if any(wp for _, wp in trusted_order_agents):
+                        continue
+                    trusted_order_agents.append((ag, True))
+                else:
+                    trusted_order_agents.append((ag, False))
 
         for ag, was_probe in trusted_order_agents:
+            if was_probe:
+                half_open_probes_ord.append(ag.id)
             ok, lat, cand_res, err = execute_agent_capability(
                 ag, "order.status", {"order_id": order_id}
             )
@@ -868,8 +873,6 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             if not gate_ok:
                 last_err = gate_reason
                 continue
-            if is_probe:
-                half_open_probes_apt.append(cand.id)
 
             # Step 3: Real Operating-Hours Slot Validation
             hours_ok, hours_msg = _is_slot_within_hours(slot, cand.hours)
@@ -897,7 +900,9 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 last_err = hours_msg
                 continue
 
-            # Step 4: Execute booking
+            # Step 4: Execute booking (only count half_open probe when actually invoked)
+            if is_probe:
+                half_open_probes_apt.append(cand.id)
             ok, lat, res, err = execute_agent_capability(
                 cand,
                 "appointment.book",

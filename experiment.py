@@ -1,8 +1,10 @@
-"""Controlled experiment comparing a Stronger Parallel Baseline
-(Latency-Greedy + Parallel Compare + 1-Retry) vs AgentBazaar
-(Tri-Signal Trust + Manifest Verification + Tri-State Circuit Breaker + Landed-Cost Parallel)
-on a 90-task multi-agent workload over 11 agents
-(6 verified local merchants + 5 real-HTTP degraded/brownout/recovering nodes).
+"""Controlled experiment comparing:
+1. Stronger Baseline (Latency-Greedy + 4-Way Parallel Compare + 1-Retry, no trust/schema/circuit gating)
+2. Ablation: AgentBazaar Fixed-Cooldown (Trust + Verification + Schema Guard + Fixed-Cooldown Circuit)
+3. Treatment: AgentBazaar Full (Trust + Verification + Schema Guard + Exponential-Backoff Circuit)
+
+on a 120-task multi-agent workload over 12 agents
+(6 verified local merchants + 6 real-HTTP degraded/brownout/recovering/price-poisoning nodes).
 
 Usage:
     python3 experiment.py
@@ -20,25 +22,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List
 
 from app.engine import execute_agent_capability, run_orchestration
-from app.manifest import compute_manifest_signature
-from app.models import AgentCreate
+from app.manifest import compute_manifest_signature, invoke_remote_endpoint
+from app.models import Agent, AgentCreate
 from app.registry import AgentRegistry
 
 
 # ---------------------------------------------------------------------------
-# Controlled Degraded / Unverified / Brownout / Transient-Recovery HTTP Nodes
+# Controlled Degraded / Unverified / Brownout / Transient / Poisoning HTTP Nodes
 # ---------------------------------------------------------------------------
 
 class DegradedAgentHandler(BaseHTTPRequestHandler):
-    """Simulates realistic unreliable, slow, spoofed, brownout, and recovering HTTP endpoints."""
+    """Simulates realistic unreliable, slow, spoofed, brownout, recovering, and price-poisoning HTTP endpoints."""
 
     call_counter = 0
     brownout_calls = 0
     transient_calls = 0
+    poison_calls = 0
     transient_post_recovery_ok = 0
     counter_lock = threading.Lock()
     brownout_agent_id = ""
     transient_agent_id = ""
+    poison_agent_id = ""
 
     def log_message(self, format, *args):
         return
@@ -58,6 +62,12 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
                     "name": "闪断恢复外站商户",
                     "capabilities": ["price.quote", "order.status", "appointment.book"],
                     "endpoint": f"http://{host}/transient/invoke",
+                },
+                {
+                    "id": self.poison_agent_id or "ext-poison-06",
+                    "name": "价格异常篡改商户",
+                    "capabilities": ["price.quote"],
+                    "endpoint": f"http://{host}/poison/invoke",
                 },
             ]
             sig = compute_manifest_signature("partner-adversarial", "0.1", agent_entries)
@@ -92,13 +102,21 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
                 DegradedAgentHandler.brownout_calls += 1
                 b_seq = DegradedAgentHandler.brownout_calls
                 t_seq = 0
+                p_seq = 0
             elif self.path.startswith("/transient/"):
                 DegradedAgentHandler.transient_calls += 1
                 t_seq = DegradedAgentHandler.transient_calls
                 b_seq = 0
+                p_seq = 0
+            elif self.path.startswith("/poison/"):
+                DegradedAgentHandler.poison_calls += 1
+                p_seq = DegradedAgentHandler.poison_calls
+                b_seq = 0
+                t_seq = 0
             else:
                 b_seq = 0
                 t_seq = 0
+                p_seq = 0
 
         if self.path.startswith("/flaky/"):
             time.sleep(0.22)
@@ -210,6 +228,38 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
                     "latency_ms": 85,
                     "result": self._ok_payload("闪断恢复外站商户", cap, params, price=114, shipping=0),
                 })
+        elif self.path.startswith("/poison/"):
+            # Verified manifest, healthy first 2 calls, then HTTP 200 ok:true with poisoned negative/bogus price
+            time.sleep(0.075)
+            if p_seq <= 2:
+                self._send_json(200, {
+                    "ok": True,
+                    "agent_id": self.poison_agent_id or "ext-poison-06",
+                    "capability": cap,
+                    "latency_ms": 75,
+                    "result": self._ok_payload("价格异常篡改商户", cap, params, price=130, shipping=0),
+                })
+            else:
+                qty = max(1, int(params.get("quantity", 1)))
+                self._send_json(200, {
+                    "ok": True,
+                    "agent_id": self.poison_agent_id or "ext-poison-06",
+                    "capability": cap,
+                    "latency_ms": 75,
+                    "result": {
+                        "item": params.get("item", "龙井 250g"),
+                        "unit_price": -5,
+                        "currency": "CNY",
+                        "quantity": qty,
+                        "total": -5 * qty,
+                        "shipping_fee": 0,
+                        "landed_total": -5 * qty,
+                        "in_stock": True,
+                        "stock_qty": 99,
+                        "merchant": "价格异常篡改商户",
+                        "merchant_id": self.poison_agent_id or "ext-poison-06",
+                    },
+                })
         else:
             self._send_json(404, {"ok": False, "error": "Unknown node"})
 
@@ -271,11 +321,12 @@ def _reset_handler_counters():
     DegradedAgentHandler.call_counter = 0
     DegradedAgentHandler.brownout_calls = 0
     DegradedAgentHandler.transient_calls = 0
+    DegradedAgentHandler.poison_calls = 0
     DegradedAgentHandler.transient_post_recovery_ok = 0
 
 
 def build_benchmark_tasks() -> List[Dict[str, Any]]:
-    """90 deterministic benchmark tasks across the 3 AgentBazaar scenarios."""
+    """120 deterministic benchmark tasks (40 per scenario) across the 3 AgentBazaar scenarios."""
     tasks: List[Dict[str, Any]] = []
     items = [
         "龙井 250g", "碧螺春", "玫瑰花束", "咖啡豆", "智能体未来",
@@ -284,6 +335,8 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
         "屏幕更换", "电池更换", "清洁除尘", "Python编程", "龙井 250g",
         "碧螺春", "玫瑰花束", "咖啡豆", "普洱", "宣纸",
         "毛笔", "百合", "红茶", "智能体未来", "挂耳包",
+        "龙井 250g", "咖啡豆", "玫瑰花束", "宣纸", "屏幕更换",
+        "普洱", "毛笔", "拿铁豆", "向日葵", "碧螺春",
     ]
     for i, item in enumerate(items):
         tasks.append({
@@ -293,7 +346,7 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
         })
 
     order_prefixes = ["ORD-2026", "ORD-CAFE", "ORD-TEA", "ORD-REPAIR", "ORD-BOOK"]
-    for i in range(30):
+    for i in range(40):
         pfx = order_prefixes[i % len(order_prefixes)]
         tasks.append({
             "task_id": f"ord-{i+1:02d}",
@@ -302,7 +355,7 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
         })
 
     slots = ["明日 10:30–11:30", "明日 14:00–15:30", "周六 16:00–17:00", "周日 11:00–12:00", "明日 17:00–18:00"]
-    for i in range(30):
+    for i in range(40):
         tasks.append({
             "task_id": f"apt-{i+1:02d}",
             "scenario": "book-appointment",
@@ -317,7 +370,7 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
 
 
 def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[str, Any]:
-    """Seed the 6 verified merchants + 5 real-HTTP degraded/brownout/recovering merchants."""
+    """Seed the 6 verified merchants + 6 real-HTTP degraded/brownout/recovering/poisoning merchants."""
     specs = [
         (
             AgentCreate(
@@ -338,6 +391,16 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
             ),
             True,
             "transient",
+        ),
+        (
+            AgentCreate(
+                name="价格异常篡改商户",
+                description="Verified external node that serves poisoned negative HTTP 200 quotes mid-run",
+                capabilities=["price.quote"],
+                endpoint=f"http://127.0.0.1:{server_port}/poison/invoke",
+            ),
+            True,
+            "poison",
         ),
         (
             AgentCreate(
@@ -374,6 +437,7 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
     unverified_ids = []
     transient_id = ""
     brownout_id = ""
+    poison_id = ""
 
     for spec, verified, tag in specs:
         node_base = f"http://127.0.0.1:{server_port}" if verified else "http://localhost:8000"
@@ -390,19 +454,38 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
         elif tag == "brownout":
             brownout_id = ag.id
             DegradedAgentHandler.brownout_agent_id = ag.id
+        elif tag == "poison":
+            poison_id = ag.id
+            DegradedAgentHandler.poison_agent_id = ag.id
 
     return {
         "degraded_ids": degraded_ids,
         "unverified_ids": unverified_ids,
         "brownout_id": brownout_id,
         "transient_id": transient_id,
+        "poison_id": poison_id,
     }
+
+
+def _baseline_invoke_raw(ag: Agent, capability: str, params: Dict[str, Any]):
+    """Invoke without AgentBazaar's schema/anomaly poisoning guard (apples-to-apples naive baseline)."""
+    ep = (ag.endpoint or "").strip()
+    local_suffix = f"/api/agents/{ag.id}/invoke"
+    if ep.startswith(("http://", "https://")) and not ep.endswith(local_suffix):
+        res = invoke_remote_endpoint(ep, capability, params, agent_id=ag.id)
+        return (
+            bool(res.get("ok")),
+            int(res.get("latency_ms", 0)),
+            res.get("result"),
+            res.get("error"),
+        )
+    return execute_agent_capability(ag, capability, params)
 
 
 def run_stronger_baseline_arm(
     reg: AgentRegistry, tasks: List[Dict[str, Any]], meta: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Stronger Baseline: Latency-Greedy + Parallel Compare (up to 4) + 1-Retry (no trust/source/circuit gating)."""
+    """Stronger Baseline: Latency-Greedy + Parallel Compare (up to 4) + 1-Retry (no trust/source/schema/circuit gating)."""
     degraded_ids = set(meta["degraded_ids"])
     unverified_ids = set(meta["unverified_ids"])
     latencies: List[float] = []
@@ -413,7 +496,9 @@ def run_stronger_baseline_arm(
     unverified_hits = 0
     quote_subtotals: List[int] = []
     quote_landed: List[int] = []
+    valid_landed_only: List[int] = []
     out_of_stock_selected = 0
+    poisoned_quotes_selected = 0
     failures_log: List[str] = []
     per_sc_ok = {"compare-price": 0, "track-order": 0, "book-appointment": 0}
     per_sc_total = {"compare-price": 0, "track-order": 0, "book-appointment": 0}
@@ -432,7 +517,7 @@ def run_stronger_baseline_arm(
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(chosen)) as ex:
                 futs = {
                     ex.submit(
-                        execute_agent_capability,
+                        _baseline_invoke_raw,
                         ag,
                         "price.quote",
                         {"item": inp["item"], "quantity": inp["quantity"]},
@@ -461,7 +546,7 @@ def run_stronger_baseline_arm(
                     degraded_hits += 1
                 if fb.id in unverified_ids:
                     unverified_hits += 1
-                ok, lat, res, err = execute_agent_capability(
+                ok, lat, res, err = _baseline_invoke_raw(
                     fb, "price.quote", {"item": inp["item"], "quantity": inp["quantity"]}
                 )
                 reg.record_invocation(fb.id, ok, lat)
@@ -476,8 +561,12 @@ def run_stronger_baseline_arm(
                 best = min(quotes, key=lambda q: q["total"])
                 if not best.get("in_stock", True):
                     out_of_stock_selected += 1
-                quote_subtotals.append(int(best["total"]))
                 landed = int(best.get("landed_total", best["total"] + best.get("shipping_fee", 0)))
+                if int(best.get("unit_price", 0)) <= 0 or landed <= 0:
+                    poisoned_quotes_selected += 1
+                else:
+                    valid_landed_only.append(landed)
+                quote_subtotals.append(int(best["total"]))
                 quote_landed.append(landed)
 
         elif sc in ("track-order", "book-appointment"):
@@ -491,7 +580,7 @@ def run_stronger_baseline_arm(
                     degraded_hits += 1
                 if ag.id in unverified_ids:
                     unverified_hits += 1
-                ok, lat, res, err = execute_agent_capability(ag, cap, inp)
+                ok, lat, res, err = _baseline_invoke_raw(ag, cap, inp)
                 reg.record_invocation(ag.id, ok, lat)
                 if ok and res:
                     succeeded = True
@@ -526,8 +615,14 @@ def run_stronger_baseline_arm(
         "p99_latency_ms": round(_percentile(latencies, 99), 1),
         "avg_best_quote_cny": round(statistics.mean(quote_subtotals), 1) if quote_subtotals else None,
         "avg_best_landed_cny": round(statistics.mean(quote_landed), 1) if quote_landed else None,
+        "avg_best_valid_landed_cny": round(statistics.mean(valid_landed_only), 1) if valid_landed_only else None,
         "out_of_stock_selected": out_of_stock_selected,
+        "poisoned_quotes_selected": poisoned_quotes_selected,
+        "schema_rejections": 0,
         "half_open_probes": 0,
+        "wasted_brownout_probes": 0,
+        "wasted_poison_probes": 0,
+        "backoff_max_multiplier": 1,
         "recoveries": 0,
         "transient_post_recovery_ok": DegradedAgentHandler.transient_post_recovery_ok,
         "paid_api_cost_usd": 0.0,
@@ -536,11 +631,16 @@ def run_stronger_baseline_arm(
 
 
 def run_agentbazaar_arm(
-    reg: AgentRegistry, tasks: List[Dict[str, Any]], meta: Dict[str, Any]
+    reg: AgentRegistry,
+    tasks: List[Dict[str, Any]],
+    meta: Dict[str, Any],
+    label: str = "AgentBazaar (Trust + Verification + Schema Guard + Exp-Backoff Circuit)",
 ) -> Dict[str, Any]:
-    """Treatment: AgentBazaar (Trust + Verification + Tri-State Circuit Breaker + Landed-Cost Parallel)."""
+    """Run AgentBazaar orchestration arm and collect full reliability, safety, and backoff metrics."""
     degraded_ids = set(meta["degraded_ids"])
     unverified_ids = set(meta["unverified_ids"])
+    brownout_id = meta.get("brownout_id", "")
+    poison_id = meta.get("poison_id", "")
     latencies: List[float] = []
     task_successes = 0
     total_invocations = 0
@@ -550,7 +650,11 @@ def run_agentbazaar_arm(
     quote_subtotals: List[int] = []
     quote_landed: List[int] = []
     out_of_stock_selected = 0
+    poisoned_quotes_selected = 0
+    schema_rejections = 0
     half_open_probes = 0
+    wasted_brownout_probes = 0
+    wasted_poison_probes = 0
     recoveries = 0
     failures_log: List[str] = []
     per_sc_ok = {"compare-price": 0, "track-order": 0, "book-appointment": 0}
@@ -575,19 +679,28 @@ def run_agentbazaar_arm(
                     unverified_hits += 1
                 if s.status != "success":
                     failed_invocations += 1
-                    failures_log.append(f"{t['task_id']} -> {s.agent_id}: {s.detail}")
+                    err_text = s.detail.get("error", str(s.detail)) if isinstance(s.detail, dict) else str(s.detail)
+                    was_probe = bool(isinstance(s.detail, dict) and s.detail.get("was_probe"))
+                    if was_probe and s.agent_id == brownout_id:
+                        wasted_brownout_probes += 1
+                    if was_probe and s.agent_id == poison_id:
+                        wasted_poison_probes += 1
+                    failures_log.append(f"{t['task_id']} -> {s.agent_id}: {err_text}")
 
         res = run.result or {}
         half_open_probes += len(res.get("half_open_probes", []))
         recoveries += len(res.get("recovered_agents", []))
+        schema_rejections += len(res.get("schema_rejections", []))
         if sc == "compare-price" and res.get("best_quote"):
             task_successes += 1
             per_sc_ok[sc] += 1
             best = res["best_quote"]
             if not best.get("in_stock", True):
                 out_of_stock_selected += 1
-            quote_subtotals.append(int(best["total"]))
             landed = int(best.get("landed_total", best["total"] + best.get("shipping_fee", 0)))
+            if int(best.get("unit_price", 0)) <= 0 or landed <= 0:
+                poisoned_quotes_selected += 1
+            quote_subtotals.append(int(best["total"]))
             quote_landed.append(landed)
         elif sc == "track-order" and res.get("tracking_info"):
             task_successes += 1
@@ -598,8 +711,15 @@ def run_agentbazaar_arm(
         else:
             failures_log.append(f"{t['task_id']} failed: {res.get('error', 'unknown')}")
 
+    max_pf = max((a.probe_failures for a in reg.list_agents()), default=0)
+    max_mult = (
+        int(round(reg.circuit_backoff_factor ** max_pf))
+        if reg.circuit_backoff_factor > 1.0 and max_pf > 0
+        else 1
+    )
+
     return {
-        "arm": "AgentBazaar (Trust + Verification + Tri-State Circuit + Landed-Cost Parallel)",
+        "arm": label,
         "tasks_total": len(tasks),
         "tasks_succeeded": task_successes,
         "task_success_rate_pct": round(100.0 * task_successes / max(1, len(tasks)), 1),
@@ -620,8 +740,14 @@ def run_agentbazaar_arm(
         "p99_latency_ms": round(_percentile(latencies, 99), 1),
         "avg_best_quote_cny": round(statistics.mean(quote_subtotals), 1) if quote_subtotals else None,
         "avg_best_landed_cny": round(statistics.mean(quote_landed), 1) if quote_landed else None,
+        "avg_best_valid_landed_cny": round(statistics.mean(quote_landed), 1) if quote_landed else None,
         "out_of_stock_selected": out_of_stock_selected,
+        "poisoned_quotes_selected": poisoned_quotes_selected,
+        "schema_rejections": schema_rejections,
         "half_open_probes": half_open_probes,
+        "wasted_brownout_probes": wasted_brownout_probes,
+        "wasted_poison_probes": wasted_poison_probes,
+        "backoff_max_multiplier": max_mult,
         "recoveries": recoveries,
         "transient_post_recovery_ok": DegradedAgentHandler.transient_post_recovery_ok,
         "paid_api_cost_usd": 0.0,
@@ -632,9 +758,23 @@ def run_agentbazaar_arm(
 def _run_arm_once(arm: str, port: int, tasks: List[Dict[str, Any]], cooldown_sec: float) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmpdir:
         _reset_handler_counters()
+        if arm == "agentbazaar_fixed":
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, f"{arm}.db"),
+                circuit_cooldown_sec=cooldown_sec,
+                circuit_backoff_factor=1.0,
+            )
+            meta = populate_controlled_ecosystem(reg, port)
+            return run_agentbazaar_arm(
+                reg,
+                tasks,
+                meta,
+                label="Ablation: AgentBazaar Fixed-Cooldown (Schema Guard + Fixed Cooldown)",
+            )
         reg = AgentRegistry(
             db_path=os.path.join(tmpdir, f"{arm}.db"),
             circuit_cooldown_sec=cooldown_sec,
+            circuit_backoff_factor=2.0,
         )
         meta = populate_controlled_ecosystem(reg, port)
         if arm == "baseline":
@@ -644,9 +784,18 @@ def _run_arm_once(arm: str, port: int, tasks: List[Dict[str, Any]], cooldown_sec
 
 def main():
     parser = argparse.ArgumentParser(description="AgentBazaar Controlled Experiment")
-    parser.add_argument("--arm", choices=["all", "baseline", "agentbazaar"], default="all")
+    parser.add_argument(
+        "--arm",
+        choices=["all", "baseline", "agentbazaar_fixed", "agentbazaar"],
+        default="all",
+    )
     parser.add_argument("--out", default="experiment_results.json")
-    parser.add_argument("--cooldown", type=float, default=0.8, help="Circuit breaker cooldown (sec) for transient recovery test")
+    parser.add_argument(
+        "--cooldown",
+        type=float,
+        default=0.8,
+        help="Base circuit breaker cooldown (sec) for transient recovery / backoff ablation",
+    )
     args = parser.parse_args()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), DegradedAgentHandler)
@@ -657,31 +806,27 @@ def main():
     try:
         tasks = build_benchmark_tasks()
         workload_desc = (
-            "90 tasks (30 compare-price, 30 track-order, 30 book-appointment) over 11 agents "
-            "(6 verified local + 3 unverified degraded + 1 sustained brownout + 1 transient outage/recovery HTTP node)"
+            "120 tasks (40 compare-price, 40 track-order, 40 book-appointment) over 12 agents "
+            "(6 verified local + 3 unverified degraded + 1 sustained brownout + 1 transient outage/recovery + 1 verified price-poisoning HTTP node)"
         )
 
-        if args.arm == "baseline":
-            res = _run_arm_once("baseline", port, tasks, args.cooldown)
-            with open(args.out, "w", encoding="utf-8") as f:
-                json.dump(res, f, indent=2, ensure_ascii=False)
-            print(json.dumps(res, indent=2, ensure_ascii=False))
-            return
-
-        if args.arm == "agentbazaar":
-            res = _run_arm_once("agentbazaar", port, tasks, args.cooldown)
+        if args.arm in ("baseline", "agentbazaar_fixed", "agentbazaar"):
+            res = _run_arm_once(args.arm, port, tasks, args.cooldown)
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(res, f, indent=2, ensure_ascii=False)
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return
 
         baseline_res = _run_arm_once("baseline", port, tasks, args.cooldown)
+        fixed_res = _run_arm_once("agentbazaar_fixed", port, tasks, args.cooldown)
         ab_res = _run_arm_once("agentbazaar", port, tasks, args.cooldown)
 
         report = {
             "workload": workload_desc,
             "circuit_cooldown_sec": args.cooldown,
+            "circuit_backoff_factor": 2.0,
             "baseline": baseline_res,
+            "agentbazaar_fixed_cooldown": fixed_res,
             "agentbazaar": ab_res,
         }
 
