@@ -1,12 +1,64 @@
 """Manifest generation conforming to Open Agentic Web specification and external discovery."""
 
 import hashlib
+import ipaddress
 import json
+import os
+import socket
 import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 from app.models import Agent
+
+
+def validate_public_url(url: str) -> Optional[str]:
+    """SSRF guard: only public http/https URLs may be fetched.
+
+    Returns an error string when the URL must be blocked, else None.
+    DNS is resolved and every resulting address must be a global
+    (public) IP, so hostnames pointing at private, loopback or
+    link-local addresses are rejected. Set
+    AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY=1 only for local demos.
+    """
+    if os.environ.get("AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY") == "1":
+        return None
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return f"Blocked non-http(s) URL scheme: {parsed.scheme or '(none)'}"
+    host = parsed.hostname
+    if not host:
+        return "Blocked URL without a hostname"
+    if parsed.username or parsed.password:
+        return "Blocked URL with embedded credentials"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        return f"DNS resolution failed for {host}: {e}"
+    if not infos:
+        return f"DNS resolution returned no addresses for {host}"
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            return (f"Blocked non-public address {ip} for host {host} "
+                    "(private/loopback/link-local targets are not allowed)")
+    return None
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect hop against the SSRF guard."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        err = validate_public_url(newurl)
+        if err:
+            raise ValueError(err)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_urlopen(req, timeout: float):
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 
 def compute_manifest_signature(
@@ -153,6 +205,10 @@ def fetch_and_discover(url: str, timeout: float = 10.0) -> Dict[str, Any]:
         urllib.parse.urlparse(site_base).path.rstrip("/")
     )
 
+    block = validate_public_url(target_url)
+    if block:
+        return {"ok": False, "url": target_url, "error": block}
+
     req = urllib.request.Request(
         target_url,
         headers={
@@ -162,7 +218,7 @@ def fetch_and_discover(url: str, timeout: float = 10.0) -> Dict[str, Any]:
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with _safe_urlopen(req, timeout=timeout) as response:
             if response.status != 200:
                 return {
                     "ok": False,
@@ -239,6 +295,19 @@ def invoke_remote_endpoint(
             "error": f"Invalid remote endpoint URL: '{raw_ep}'",
         }
 
+    block = validate_public_url(raw_ep)
+    if block:
+        return {
+            "agent_id": agent_id,
+            "capability": capability,
+            "source_site": source_site or parsed.netloc,
+            "endpoint": raw_ep,
+            "ok": False,
+            "latency_ms": 0,
+            "result": None,
+            "error": block,
+        }
+
     resolved_source = source_site or parsed.netloc
     payload_bytes = json.dumps(
         {"capability": capability, "params": params}, ensure_ascii=False
@@ -257,7 +326,7 @@ def invoke_remote_endpoint(
 
     t0 = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _safe_urlopen(req, timeout=timeout) as resp:
             elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
             charset = resp.headers.get_content_charset() or "utf-8"
             data = json.loads(resp.read().decode(charset))

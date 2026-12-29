@@ -298,6 +298,9 @@ def invoke_agent(agent_id: str, payload: InvokeRequest):
 @app.get("/api/discover")
 def discover_external_agents(url: str = Query(..., description="Target site URL"), request: Request = None):
     raw = (url or "").strip()
+    if "://" in raw and not raw.startswith(("http://", "https://")):
+        return {"ok": False, "url": raw,
+                "error": "Blocked non-http(s) URL scheme"}
     parsed = urllib.parse.urlparse(raw if raw.startswith(("http://", "https://")) else f"http://{raw}")
     # Support in-process resolution for /partner/{token} even under TestClient
     if parsed.path.startswith("/partner/"):
@@ -495,7 +498,23 @@ def get_run(run_id: str):
 
 
 @app.post("/api/reset")
-def reset_demo_data():
+def reset_demo_data(request: Request):
+    """Reset demo data. Disabled on public deployments by default.
+
+    Enable for local demos with AGENTBAZAAR_ENABLE_RESET=1, or set
+    AGENTBAZAAR_RESET_TOKEN and send it as the X-Reset-Token header.
+    """
+    token = os.environ.get("AGENTBAZAAR_RESET_TOKEN", "")
+    provided = request.headers.get("x-reset-token", "")
+    enabled = os.environ.get("AGENTBAZAAR_ENABLE_RESET") == "1"
+    if not enabled and not (
+            token and provided
+            and secrets.compare_digest(token, provided)):
+        raise HTTPException(
+            status_code=403,
+            detail="Reset is disabled on public deployments. "
+                   "Set AGENTBAZAAR_ENABLE_RESET=1 for local demos "
+                   "or send a valid X-Reset-Token header.")
     registry.reset_to_seeds()
     return {"ok": True, "message": "Demo agents and statistics reset to seed data."}
 

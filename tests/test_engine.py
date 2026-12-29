@@ -10,6 +10,8 @@ from app.registry import AgentRegistry
 
 class TestRuleEngine(unittest.TestCase):
     def setUp(self):
+        # Local fake-external servers: SSRF local-demo escape hatch on.
+        os.environ["AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY"] = "1"
         self.mock_tea_agent = Agent(
             id="shop-tea-001",
             name="云雾茶行",

@@ -166,7 +166,7 @@ python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖范围包括（共 45 项，全部使用隔离临时 SQLite 数据库，绝不污染演示数据）：
+测试覆盖范围包括（共 48 项，全部使用隔离临时 SQLite 数据库，绝不污染演示数据）：
 1. **信任评分、来源验真与指数退避熔断单元测试 (`test_trust.py`)**：覆盖理想节点 (100分)、零调用新建节点 (95分)、全失败节点、极端延迟 (>2000ms 归零)、边界截断、Manifest SHA-256 签名防篡改、外部未验真端点降分、调用历史轨迹、连败 3 次触发熔断隔离、冷却期后半开探测恢复/再开启、**指数退避冷却翻倍与上限封顶及恢复清零**、**旧版 SQLite 表自动迁移 `probe_failures`** 及验真持久化重算；
 2. **规则引擎、防投毒校验与并发调度测试 (`test_engine.py`)**：验证同商品重复调用幂等性、商家自定义目录 (`catalog`) 单价/库存驱动、**实付到手价（商品小计 + 运费，满 ¥99 包邮）排序**、缺货降级与非法数量钳制、**远程响应 Schema 防投毒校验与恶意负价节点熔断隔离**、营业时间校验拦截非营业时段预约、订单前缀路由与熔断故障转移、低信任节点拦截，以及未验真节点不饿死已验真半开探测节点；
 3. **API 端点与前端完整性集成测试 (`test_api.py`)**：使用隔离临时库与 FastAPI TestClient 全流程覆盖健康检查、带目录注册、排序检索、试调用、`POST /api/agents/{id}/verify` 实时 Manifest 验真与篡改检测、**`POST /api/agents/{id}/probe` 主动只读探测恢复与退避升级**、**`/api/cross-invoke` 拦截恶意负价**、Manifest 签名校验、信任历史曲线、一键生成 Partner Site B 跨站发现与调用、协作场景、SSR 首屏水合渲染及零 CDN / 零 emoji 图标检查。
@@ -185,3 +185,11 @@ python3 -m unittest discover -s tests -v
 ## 开源协议 (License)
 
 本项目遵循开放源码协议开源发布，代码可在符合比赛规则的前提下自由分发与研究。
+
+
+---
+
+## 公开部署安全 (Public Deployment Safety)
+
+- `POST /api/reset` 默认禁用（公开部署返回 403）。本地演示设 `AGENTBAZAAR_ENABLE_RESET=1` 启用，或设 `AGENTBAZAAR_RESET_TOKEN` 并以 `X-Reset-Token` 请求头调用。
+- 跨站发现与远程调用（`/api/discover`、`/api/cross-invoke`）只放行公网 http/https 地址：DNS 解析结果逐一校验为公网 IP，私有/回环/链路本地地址与重定向到内网的跳转一律拦截。仅本地演示可用 `AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY=1` 放行本地地址，公开部署不要设置。

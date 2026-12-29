@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import unittest.mock
 import unittest
 from fastapi.testclient import TestClient
 import app.main as app_main
@@ -16,10 +17,15 @@ class TestAPIEndpoints(unittest.TestCase):
         cls.registry = AgentRegistry(db_path=os.path.join(cls._tmpdir.name, "api_test.db"))
         app_main.registry = cls.registry
         cls.client = TestClient(app_main.app)
+        # Local fake-external test servers run on 127.0.0.1; the SSRF
+        # guard's local-demo escape hatch is on for this suite, and the
+        # security tests below explicitly clear it.
+        os.environ["AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY"] = "1"
 
     @classmethod
     def tearDownClass(cls):
         app_main.registry = cls._orig_registry
+        os.environ.pop("AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY", None)
         cls._tmpdir.cleanup()
 
     def test_health_check(self):
@@ -183,10 +189,73 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertTrue(data3["result"]["confirmation_code"].startswith("AB-"))
 
     def test_reset_endpoint(self):
-        """POST /api/reset restores database to clean seed agents."""
-        res = self.client.post("/api/reset")
+        """POST /api/reset works when explicitly enabled (local demo)."""
+        with unittest.mock.patch.dict(
+                os.environ, {"AGENTBAZAAR_ENABLE_RESET": "1"}):
+            res = self.client.post("/api/reset")
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.json()["ok"])
+
+    def test_reset_disabled_on_public_deployment(self):
+        """POST /api/reset is refused by default; token header unlocks."""
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("AGENTBAZAAR_ENABLE_RESET",
+                            "AGENTBAZAAR_RESET_TOKEN")}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            res = self.client.post("/api/reset")
+            self.assertEqual(res.status_code, 403)
+        with unittest.mock.patch.dict(
+                os.environ, {"AGENTBAZAAR_RESET_TOKEN": "s3cret-test"}):
+            bad = self.client.post(
+                "/api/reset", headers={"X-Reset-Token": "wrong"})
+            self.assertEqual(bad.status_code, 403)
+            good = self.client.post(
+                "/api/reset", headers={"X-Reset-Token": "s3cret-test"})
+            self.assertEqual(good.status_code, 200)
+            self.assertTrue(good.json()["ok"])
+
+    def test_discover_blocks_private_addresses(self):
+        """SSRF guard: private/loopback/link-local discovery is refused."""
+        env = {k: v for k, v in os.environ.items()
+               if k != "AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self._assert_discover_blocked()
+
+    def _assert_discover_blocked(self):
+        for target in ("http://127.0.0.1:59999", "http://10.0.0.5",
+                       "http://192.168.1.1", "http://169.254.169.254",
+                       "http://[::1]", "http://localhost:8000",
+                       "file:///etc/passwd"):
+            res = self.client.get(f"/api/discover?url={target}")
+            self.assertEqual(res.status_code, 200, target)
+            self.assertFalse(res.json()["ok"], target)
+            self.assertIn("Blocked", res.json()["error"], target)
+
+    def test_validate_public_url_dns(self):
+        """Public hostnames pass; DNS rebinding to private IPs is blocked."""
+        from app.manifest import validate_public_url
+        env = {k: v for k, v in os.environ.items()
+               if k != "AGENTBAZAAR_ALLOW_PRIVATE_DISCOVERY"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self._validate_public_url_dns(validate_public_url)
+
+    def _validate_public_url_dns(self, validate_public_url):
+
+        def fake_dns(ip):
+            return lambda *a, **k: [
+                (2, 1, 6, "", (ip, a[1] if len(a) > 1 else 443))]
+
+        with unittest.mock.patch(
+                "app.manifest.socket.getaddrinfo",
+                fake_dns("93.184.216.34")):
+            self.assertIsNone(
+                validate_public_url("https://example.com/site"))
+        with unittest.mock.patch(
+                "app.manifest.socket.getaddrinfo",
+                fake_dns("10.1.2.3")):
+            err = validate_public_url("https://rebind.example.com/")
+            self.assertIsNotNone(err)
+            self.assertIn("Blocked", err)
 
     def test_manifest_signature_and_sorting(self):
         """Manifest includes verifiable signature and /api/agents supports sorting."""
