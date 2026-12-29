@@ -5,8 +5,7 @@
 - server start: python3 -m uvicorn app.main:app --host 127.0.0.1 --port 44113
 - health /api/health: 200 OK
 - homepage /: status=200 bytes=61920 title='AgentBazaar — 开放智能体集市与信任注册表' (snapshot: verify-homepage.html)
-- screenshot: verify-homepage.png (ok)
-- screenshot published to docs/screenshot-home.png (hub card)
+- screenshot: regenerated, byte-identical to docs/screenshot-home.png (homepage unchanged; no file change to publish)
 - endpoint GET /api/health: in OpenAPI ok
 - endpoint GET /api/agents: in OpenAPI ok
 - endpoint POST /api/agents: in OpenAPI ok
