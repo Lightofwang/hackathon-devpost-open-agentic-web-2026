@@ -1,9 +1,10 @@
 # VERIFY.md — worker verification gate
 
-- tests: exit=0 Ran 45 tests in 5.260s  OK
-- server start: python3 -m uvicorn app.main:app --host 127.0.0.1 --port 39817
+- tests: exit=0 Ran 54 tests in 5.663s  OK
+- public-deploy safety: ok
+- server start: python3 -m uvicorn app.main:app --host 127.0.0.1 --port 44113
 - health /api/health: 200 OK
-- homepage /: status=200 bytes=55970 title='AgentBazaar — 开放智能体集市与信任注册表' (snapshot: verify-homepage.html)
+- homepage /: status=200 bytes=61920 title='AgentBazaar — 开放智能体集市与信任注册表' (snapshot: verify-homepage.html)
 - screenshot: verify-homepage.png (ok)
 - screenshot published to docs/screenshot-home.png (hub card)
 - endpoint GET /api/health: in OpenAPI ok
@@ -18,4 +19,4 @@
 - README.md: stale-state markers none
 - README.md: approved-style violations none
 
-Result: PASS (2026-12-26T02:24:08.040887+00:00)
+Result: PASS (2026-12-29T02:27:04.890488+00:00)
