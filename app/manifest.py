@@ -1,6 +1,8 @@
 """Manifest generation conforming to Open Agentic Web specification and external discovery."""
 
+import datetime
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -10,6 +12,149 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 from app.models import Agent
+
+
+def _quote_signing_secret() -> bytes:
+    """Secret key for local demo HMAC quote receipts (env-overridable)."""
+    return os.environ.get(
+        "AGENTBAZAAR_SIGNING_SECRET", "agentbazaar-local-demo-hmac-v1"
+    ).encode("utf-8")
+
+
+def compute_catalog_digest(agent: Agent) -> str:
+    """Compute a SHA-256 canonical digest over storefront metadata & published catalog."""
+    catalog_entries = sorted(
+        [
+            {
+                "item": c.item,
+                "unit_price": int(c.unit_price),
+                "stock": int(c.stock),
+                "unit": c.unit,
+            }
+            for c in (agent.catalog or [])
+        ],
+        key=lambda x: x["item"],
+    )
+    payload = json.dumps(
+        {
+            "id": agent.id,
+            "name": agent.name,
+            "price_range": agent.price_range,
+            "hours": agent.hours,
+            "catalog": catalog_entries,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"sha256:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
+
+
+def _canonical_quote_payload(quote: Dict[str, Any]) -> bytes:
+    fields = {
+        "quote_id": str(quote.get("quote_id") or ""),
+        "merchant_id": str(quote.get("merchant_id") or ""),
+        "item": str(quote.get("item") or ""),
+        "unit_price": quote.get("unit_price"),
+        "quantity": quote.get("quantity"),
+        "total": quote.get("total"),
+        "shipping_fee": quote.get("shipping_fee", 0),
+        "landed_total": quote.get("landed_total", quote.get("total")),
+        "currency": str(quote.get("currency") or "CNY"),
+        "quote_issued_at": str(quote.get("quote_issued_at") or ""),
+        "quote_expires_at": str(quote.get("quote_expires_at") or ""),
+    }
+    return json.dumps(
+        fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def sign_quote_receipt(quote: Dict[str, Any], ttl_sec: int = 1800) -> Dict[str, Any]:
+    """Attach an HMAC-SHA256 integrity receipt to a locally issued price.quote."""
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    expires = now + datetime.timedelta(seconds=max(1, int(ttl_sec)))
+    signed = dict(quote)
+    issued_iso = now.isoformat()
+    expires_iso = expires.isoformat()
+    seed = f"{signed.get('merchant_id')}:{signed.get('item')}:{signed.get('total')}:{issued_iso}"
+    quote_id = f"ABQ-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:8].upper()}"
+    signed["quote_id"] = quote_id
+    signed["quote_issued_at"] = issued_iso
+    signed["quote_expires_at"] = expires_iso
+    signed["quote_sig_alg"] = "hmac-sha256-v1"
+    mac = hmac.new(
+        _quote_signing_secret(), _canonical_quote_payload(signed), hashlib.sha256
+    ).hexdigest()
+    signed["quote_signature"] = f"hmac-sha256:{mac}"
+    return signed
+
+
+def verify_quote_receipt(quote: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify HMAC-SHA256 integrity and expiry of a signed quote receipt."""
+    if not isinstance(quote, dict):
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "expired": False,
+            "quote_id": None,
+            "reason": "invalid_quote_object",
+        }
+    quote_id = quote.get("quote_id")
+    sig = str(quote.get("quote_signature") or "")
+    if not quote_id or not sig.startswith("hmac-sha256:"):
+        return {
+            "valid": False,
+            "signature_valid": False,
+            "expired": False,
+            "quote_id": quote_id,
+            "reason": "missing_signature_or_quote_id",
+        }
+    expected_mac = hmac.new(
+        _quote_signing_secret(), _canonical_quote_payload(quote), hashlib.sha256
+    ).hexdigest()
+    expected_sig = f"hmac-sha256:{expected_mac}"
+    sig_ok = hmac.compare_digest(sig, expected_sig)
+
+    expired = False
+    exp_raw = str(quote.get("quote_expires_at") or "").replace("Z", "+00:00")
+    if exp_raw:
+        try:
+            exp_dt = datetime.datetime.fromisoformat(exp_raw)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+            expired = datetime.datetime.now(datetime.timezone.utc) > exp_dt
+        except ValueError:
+            return {
+                "valid": False,
+                "signature_valid": sig_ok,
+                "expired": False,
+                "quote_id": quote_id,
+                "reason": "invalid_expiry_timestamp",
+            }
+    else:
+        return {
+            "valid": False,
+            "signature_valid": sig_ok,
+            "expired": False,
+            "quote_id": quote_id,
+            "reason": "missing_expiry_timestamp",
+        }
+
+    if not sig_ok:
+        reason = "signature_mismatch_tampered"
+    elif expired:
+        reason = "quote_expired"
+    else:
+        reason = "verified_valid_receipt"
+
+    return {
+        "valid": bool(sig_ok and not expired),
+        "signature_valid": sig_ok,
+        "expired": expired,
+        "quote_id": quote_id,
+        "reason": reason,
+        "quote_expires_at": quote.get("quote_expires_at"),
+    }
 
 
 def validate_public_url(url: str) -> Optional[str]:
@@ -118,6 +263,7 @@ def generate_agent_network_manifest(
                     "next_probe_at": a.next_probe_at,
                     "verify_reason": a.verify_reason,
                     "verified_at": a.verified_at,
+                    "catalog_digest": compute_catalog_digest(a),
                 },
             }
         )

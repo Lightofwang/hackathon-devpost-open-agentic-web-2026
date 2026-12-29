@@ -19,12 +19,23 @@ from app.engine import (
     validate_capability_result,
 )
 from app.manifest import (
+    compute_catalog_digest,
     evaluate_source_verifiability,
     fetch_and_discover,
     generate_agent_network_manifest,
     invoke_remote_endpoint,
+    verify_quote_receipt,
 )
-from app.models import Agent, AgentCreate, CrossInvokeRequest, InvokeRequest, RunCreate, TrustBreakdown
+from app.models import (
+    Agent,
+    AgentCreate,
+    AgentUpdate,
+    CrossInvokeRequest,
+    InvokeRequest,
+    QuoteVerifyRequest,
+    RunCreate,
+    TrustBreakdown,
+)
 from app.registry import AgentRegistry
 
 app = FastAPI(
@@ -138,6 +149,7 @@ def _serialize_agent(agent: Agent, history: Optional[list] = None) -> Dict[str, 
         "last_failure_at": agent.last_failure_at,
         "verify_reason": agent.verify_reason,
         "verified_at": agent.verified_at,
+        "catalog_digest": compute_catalog_digest(agent),
     }
     if history is not None:
         data["history"] = history
@@ -170,6 +182,21 @@ def get_agent_detail(agent_id: str):
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     history = registry.get_agent_history(agent_id, limit=20)
     return _serialize_agent(agent, history=history)
+
+
+@app.patch("/api/agents/{agent_id}")
+def update_agent_profile(agent_id: str, payload: AgentUpdate):
+    """Update a merchant's mutable storefront details (catalog, hours, price_range, description, capabilities)."""
+    updated = registry.update_agent(agent_id, payload)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    return _serialize_agent(updated)
+
+
+@app.post("/api/quotes/verify")
+def verify_quote(payload: QuoteVerifyRequest):
+    """Verify the HMAC-SHA256 integrity and expiry of a signed price.quote receipt."""
+    return verify_quote_receipt(payload.quote)
 
 
 @app.post("/api/agents/{agent_id}/verify")
@@ -463,6 +490,15 @@ def invoke_partner_agent(token: str, agent_id: str, payload: InvokeRequest, requ
         "result": result,
         "error": err,
     }
+
+
+@app.get("/api/runs")
+def list_runs(
+    limit: int = Query(20, ge=1, le=100),
+    scenario: Optional[str] = Query(None, description="Optional scenario filter"),
+):
+    """List recent multi-agent collaboration runs with audit evidence counters."""
+    return {"runs": registry.list_runs(limit=limit, scenario=scenario)}
 
 
 @app.post("/api/runs", status_code=status.HTTP_201_CREATED)

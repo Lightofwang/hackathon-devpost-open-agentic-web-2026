@@ -472,6 +472,175 @@ class TestRuleEngine(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_bait_and_switch_price_drift_and_peer_outliers(self):
+        """Positive bait-and-switch (¥1) and gouging (¥2999) quotes fail drift/consensus checks while real catalog low prices survive."""
+        from app.engine import detect_quote_outliers, validate_capability_result
+        from app.manifest import verify_quote_receipt
+
+        # 1. Local quote issues a valid signed receipt
+        ok_q, _, res_q, _ = execute_agent_capability(
+            self.mock_tea_agent, "price.quote", {"item": "龙井 250g", "quantity": 2}
+        )
+        self.assertTrue(ok_q)
+        self.assertTrue(res_q["quote_id"].startswith("ABQ-"))
+        self.assertTrue(verify_quote_receipt(res_q)["valid"])
+
+        # 2. Declared price_range (¥50–¥500) catches positive ¥1 lowball and ¥2999 extreme markup
+        ok_low, err_low = validate_capability_result(
+            "price.quote",
+            {"item": "龙井 250g", "quantity": 1},
+            {"item": "龙井 250g", "unit_price": 1, "quantity": 1, "total": 1, "currency": "CNY"},
+            agent=self.mock_tea_agent,
+        )
+        self.assertFalse(ok_low)
+        self.assertIn("bait-and-switch", err_low)
+
+        ok_high, err_high = validate_capability_result(
+            "price.quote",
+            {"item": "龙井 250g", "quantity": 1},
+            {"item": "龙井 250g", "unit_price": 2999, "quantity": 1, "total": 2999, "currency": "CNY"},
+            agent=self.mock_tea_agent,
+        )
+        self.assertFalse(ok_high)
+        self.assertIn("extreme markup", err_high)
+
+        # 3. Catalog-specific drift catches ¥25 vs listed ¥122 even though ¥25 is within ¥50–¥500 range * 0.5
+        cat_agent = Agent(
+            id="shop-cat",
+            name="目录店",
+            description="catalog drift check",
+            capabilities=["price.quote"],
+            endpoint="/api/agents/shop-cat/invoke",
+            price_range="¥20–¥500",
+            catalog=[CatalogItem(item="龙井 250g", unit_price=122, stock=10, unit="罐")],
+        )
+        ok_cd, err_cd = validate_capability_result(
+            "price.quote",
+            {"item": "龙井 250g", "quantity": 1},
+            {"item": "龙井 250g", "unit_price": 20, "quantity": 1, "total": 20, "currency": "CNY"},
+            agent=cat_agent,
+        )
+        self.assertFalse(ok_cd)
+        self.assertIn("catalog", err_cd)
+
+        # 4. Peer consensus quarantines uncataloged ¥18 spoof and ¥480 gouger, spares legitimate 20% discount AND catalog_matched low price
+        sample_quotes = [
+            {"merchant_id": "a", "unit_price": 120, "catalog_matched": False},
+            {"merchant_id": "b", "unit_price": 96, "catalog_matched": False},  # 20% discount, MUST survive
+            {"merchant_id": "c", "unit_price": 128, "catalog_matched": False},
+            {"merchant_id": "cat-low", "unit_price": 35, "catalog_matched": True},  # published catalog low price
+            {"merchant_id": "spoof", "unit_price": 18, "catalog_matched": False},  # < 35% of median 120
+            {"merchant_id": "gouge", "unit_price": 450, "catalog_matched": False},  # > 3x median 120
+        ]
+        clean, flagged = detect_quote_outliers(sample_quotes)
+        clean_ids = {q["merchant_id"] for q in clean}
+        flagged_map = {q["merchant_id"]: q["anomaly_flag"] for q in flagged}
+        self.assertIn("b", clean_ids)
+        self.assertIn("cat-low", clean_ids)
+        self.assertEqual(flagged_map.get("spoof"), "suspicious_lowball")
+        self.assertEqual(flagged_map.get("gouge"), "extreme_markup")
+
+    def test_compare_price_quarantines_positive_bait_node_end_to_end(self):
+        """A verified external node serving positive ¥15 bait-and-switch quotes is quarantined and cannot win compare-price."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.manifest import compute_manifest_signature
+
+        state = {"endpoint": "", "agent_id": ""}
+
+        class BaitHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/.well-known/agent-network.json":
+                    entries = [
+                        {
+                            "id": state["agent_id"] or "bait-01",
+                            "capabilities": ["price.quote"],
+                            "endpoint": state["endpoint"],
+                        }
+                    ]
+                    sig = compute_manifest_signature("bait-net", "0.1", entries)
+                    body = json.dumps(
+                        {"network": "bait-net", "version": "0.1", "signature": sig, "agents": entries}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "agent_id": state["agent_id"],
+                        "capability": "price.quote",
+                        "latency_ms": 18,
+                        "result": {
+                            "item": "龙井 250g",
+                            "unit_price": 15,
+                            "quantity": 2,
+                            "total": 30,
+                            "shipping_fee": 0,
+                            "landed_total": 30,
+                            "currency": "CNY",
+                            "in_stock": True,
+                            "catalog_matched": False,
+                            "merchant": "钓鱼低价店",
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BaitHandler)
+        port = server.server_address[1]
+        state["endpoint"] = f"http://127.0.0.1:{port}/invoke"
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                import sqlite3
+                reg = AgentRegistry(db_path=os.path.join(tmpdir, "bait.db"), circuit_cooldown_sec=30.0)
+                with sqlite3.connect(reg.db_path) as conn:
+                    conn.execute(
+                        "DELETE FROM agents WHERE id IN ('shop-book-003', 'service-repair-004', 'shop-stationery-006')"
+                    )
+                    conn.commit()
+                bait = reg.create_agent(
+                    AgentCreate(
+                        name="钓鱼低价店",
+                        description="Verified but returns ¥15 bait-and-switch quote (passes > 0 & > 20% of ¥50)",
+                        capabilities=["price.quote"],
+                        price_range="¥50–¥500",
+                        endpoint=state["endpoint"],
+                    ),
+                    base_url=f"http://127.0.0.1:{port}",
+                )
+                state["agent_id"] = bait.id
+                for _ in range(10):
+                    reg.record_invocation(bait.id, ok=True, latency_ms=40)
+
+                run = run_orchestration(reg, "compare-price", {"item": "龙井 250g", "quantity": 2})
+                self.assertEqual(run.status, "completed")
+                self.assertNotEqual(run.result["best_quote"]["merchant_id"], bait.id)
+                self.assertGreater(run.result["best_quote"]["unit_price"], 80)
+                self.assertEqual(len(run.result["peer_outliers"]), 1)
+                self.assertEqual(run.result["peer_outliers"][0]["anomaly_flag"], "suspicious_lowball")
+                self.assertGreaterEqual(run.result["quote_receipts_issued"], 3)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

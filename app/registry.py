@@ -11,7 +11,7 @@ import statistics
 import time
 from typing import Dict, List, Optional, Tuple
 from app.manifest import evaluate_source_verifiability
-from app.models import Agent, AgentCreate, CatalogItem, TrustBreakdown, Run, RunStep
+from app.models import Agent, AgentCreate, AgentUpdate, CatalogItem, TrustBreakdown, Run, RunStep
 from app.seed import SEED_AGENTS
 
 DEFAULT_DB_PATH = os.path.join(
@@ -465,6 +465,55 @@ class AgentRegistry:
 
         return self.get_agent(new_id)
 
+    def update_agent(self, agent_id: str, payload: AgentUpdate) -> Optional[Agent]:
+        """Update mutable storefront details (catalog/hours/price_range/capabilities) without altering endpoint verification."""
+        existing = self.get_agent(agent_id)
+        if not existing:
+            return None
+
+        new_desc = payload.description.strip() if payload.description is not None and payload.description.strip() else existing.description
+        new_caps = (
+            [c.strip() for c in payload.capabilities if c.strip()]
+            if payload.capabilities is not None
+            else existing.capabilities
+        )
+        if not new_caps:
+            new_caps = existing.capabilities
+        new_price_range = (
+            payload.price_range.strip()
+            if payload.price_range is not None and payload.price_range.strip()
+            else existing.price_range
+        )
+        new_hours = (
+            payload.hours.strip()
+            if payload.hours is not None and payload.hours.strip()
+            else existing.hours
+        )
+        new_catalog = payload.catalog if payload.catalog is not None else existing.catalog
+
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE agents SET
+                    description = ?,
+                    capabilities = ?,
+                    price_range = ?,
+                    hours = ?,
+                    catalog = ?
+                WHERE id = ?
+                """,
+                (
+                    new_desc,
+                    json.dumps(new_caps, ensure_ascii=False),
+                    new_price_range,
+                    new_hours,
+                    json.dumps([c.model_dump() for c in new_catalog], ensure_ascii=False),
+                    agent_id,
+                ),
+            )
+            conn.commit()
+        return self.get_agent(agent_id)
+
     def update_verification(
         self,
         agent_id: str,
@@ -665,3 +714,40 @@ class AgentRegistry:
                 result=result_data,
                 created_at=row["created_at"],
             )
+
+    def list_runs(self, limit: int = 20, scenario: Optional[str] = None) -> List[Dict]:
+        """Return recent collaboration runs (newest first) with audit summary counters."""
+        safe_limit = max(1, min(100, int(limit)))
+        with self._conn() as conn:
+            if scenario:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE scenario = ? ORDER BY rowid DESC LIMIT ?",
+                    (scenario.strip(), safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs ORDER BY rowid DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+
+        items = []
+        for r in rows:
+            steps = json.loads(r["steps"]) if r["steps"] else []
+            res = json.loads(r["result"]) if r["result"] else {}
+            items.append(
+                {
+                    "run_id": r["run_id"],
+                    "scenario": r["scenario"],
+                    "status": r["status"],
+                    "input": json.loads(r["input_data"]) if r["input_data"] else {},
+                    "steps_count": len(steps),
+                    "summary": res.get("summary") or res.get("error") or "",
+                    "blocked_count": len(res.get("blocked_agents", [])),
+                    "schema_rejection_count": len(res.get("schema_rejections", [])),
+                    "outlier_count": len(res.get("peer_outliers", [])),
+                    "recovered_count": len(res.get("recovered_agents", [])),
+                    "quote_receipt_id": (res.get("best_quote") or {}).get("quote_id"),
+                    "created_at": r["created_at"],
+                }
+            )
+        return items

@@ -560,6 +560,60 @@ class TestAPIEndpoints(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_patch_agent_and_catalog_digest_in_manifest(self):
+        """PATCH /api/agents/{id} updates catalog/hours, changes manifest catalog_digest, and keeps endpoint intact."""
+        before = self.client.get("/api/agents/shop-tea-001").json()
+        old_digest = before["catalog_digest"]
+        old_endpoint = before["endpoint"]
+
+        res_patch = self.client.patch(
+            "/api/agents/shop-tea-001",
+            json={
+                "hours": "08:30–21:30",
+                "catalog": [
+                    {"item": "龙井 250g", "unit_price": 126, "stock": 30, "unit": "罐"},
+                    {"item": "白毫银针", "unit_price": 168, "stock": 12, "unit": "罐"},
+                ],
+            },
+        )
+        self.assertEqual(res_patch.status_code, 200)
+        after = res_patch.json()
+        self.assertEqual(after["hours"], "08:30–21:30")
+        self.assertEqual(after["endpoint"], old_endpoint)
+        self.assertNotEqual(after["catalog_digest"], old_digest)
+
+        mf = self.client.get("/.well-known/agent-network.json").json()
+        tea_entry = next(a for a in mf["agents"] if a["id"] == "shop-tea-001")
+        self.assertEqual(tea_entry["verification"]["catalog_digest"], after["catalog_digest"])
+        self.assertEqual(self.client.patch("/api/agents/no-such-agent", json={"hours": "10:00–18:00"}).status_code, 404)
+
+    def test_quote_verify_and_runs_ledger_endpoints(self):
+        """POST /api/quotes/verify checks signed receipts and GET /api/runs lists persisted audit summaries."""
+        res_run = self.client.post(
+            "/api/runs",
+            json={"scenario": "compare-price", "input": {"item": "龙井 250g", "quantity": 2}},
+        )
+        self.assertEqual(res_run.status_code, 201)
+        run_data = res_run.json()
+        best = run_data["result"]["best_quote"]
+        self.assertIn("quote_signature", best)
+
+        v_ok = self.client.post("/api/quotes/verify", json={"quote": best}).json()
+        self.assertTrue(v_ok["valid"])
+        self.assertEqual(v_ok["reason"], "verified_valid_receipt")
+
+        tampered = dict(best, unit_price=1, total=2, landed_total=2)
+        v_bad = self.client.post("/api/quotes/verify", json={"quote": tampered}).json()
+        self.assertFalse(v_bad["valid"])
+        self.assertEqual(v_bad["reason"], "signature_mismatch_tampered")
+
+        res_list = self.client.get("/api/runs?limit=5&scenario=compare-price")
+        self.assertEqual(res_list.status_code, 200)
+        runs = res_list.json()["runs"]
+        self.assertGreaterEqual(len(runs), 1)
+        self.assertEqual(runs[0]["run_id"], run_data["run_id"])
+        self.assertEqual(runs[0]["quote_receipt_id"], best["quote_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

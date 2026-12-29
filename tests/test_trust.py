@@ -322,6 +322,82 @@ class TestTrustScore(unittest.TestCase):
             self.assertGreaterEqual(len(agents), 6)
             self.assertEqual(agents[0].probe_failures, 0)
 
+    def test_catalog_digest_detects_silent_price_or_hours_mutation(self):
+        """Catalog digest must change when price, stock, or operating hours mutate."""
+        from app.manifest import compute_catalog_digest
+        from app.models import AgentUpdate, CatalogItem
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "digest.db"))
+            tea = reg.get_agent("shop-tea-001")
+            d1 = compute_catalog_digest(tea)
+            self.assertTrue(d1.startswith("sha256:"))
+
+            updated = reg.update_agent(
+                "shop-tea-001",
+                AgentUpdate(
+                    hours="08:00–22:00",
+                    catalog=[CatalogItem(item="龙井 250g", unit_price=135, stock=20, unit="罐")],
+                ),
+            )
+            d2 = compute_catalog_digest(updated)
+            self.assertNotEqual(d1, d2)
+            # Endpoint and verifiable_score remain unchanged (cannot bypass verification via PATCH)
+            self.assertEqual(updated.endpoint, tea.endpoint)
+            self.assertEqual(updated.trust_breakdown.verifiable, tea.trust_breakdown.verifiable)
+
+    def test_signed_quote_receipt_verify_tamper_and_expiry(self):
+        """Signed quote receipts verify when intact, fail on tampered price/shipping, and flag expiry."""
+        from app.manifest import sign_quote_receipt, verify_quote_receipt
+
+        raw = {
+            "merchant_id": "shop-tea-001",
+            "item": "龙井 250g",
+            "unit_price": 122,
+            "quantity": 2,
+            "total": 244,
+            "shipping_fee": 0,
+            "landed_total": 244,
+            "currency": "CNY",
+        }
+        signed = sign_quote_receipt(raw, ttl_sec=600)
+        self.assertTrue(signed["quote_id"].startswith("ABQ-"))
+        self.assertTrue(signed["quote_signature"].startswith("hmac-sha256:"))
+
+        ok_res = verify_quote_receipt(signed)
+        self.assertTrue(ok_res["valid"])
+        self.assertTrue(ok_res["signature_valid"])
+        self.assertFalse(ok_res["expired"])
+        self.assertEqual(ok_res["reason"], "verified_valid_receipt")
+
+        tampered = dict(signed, total=1, landed_total=1)
+        bad_res = verify_quote_receipt(tampered)
+        self.assertFalse(bad_res["valid"])
+        self.assertFalse(bad_res["signature_valid"])
+        self.assertEqual(bad_res["reason"], "signature_mismatch_tampered")
+
+        expired_quote = sign_quote_receipt(raw, ttl_sec=1)
+        expired_quote["quote_expires_at"] = "2020-01-01T00:00:00+00:00"
+        # Re-sign? Without re-signing it's mismatch; test missing/invalid sig cleanly too
+        self.assertFalse(verify_quote_receipt(expired_quote)["valid"])
+        self.assertEqual(
+            verify_quote_receipt({"item": "x"})["reason"], "missing_signature_or_quote_id"
+        )
+        # Test true expiry with matching signature
+        import datetime, hashlib, hmac
+        from app.manifest import _canonical_quote_payload, _quote_signing_secret
+
+        old_q = dict(signed, quote_expires_at="2020-01-01T00:00:00+00:00")
+        old_mac = hmac.new(
+            _quote_signing_secret(), _canonical_quote_payload(old_q), hashlib.sha256
+        ).hexdigest()
+        old_q["quote_signature"] = f"hmac-sha256:{old_mac}"
+        exp_res = verify_quote_receipt(old_q)
+        self.assertFalse(exp_res["valid"])
+        self.assertTrue(exp_res["signature_valid"])
+        self.assertTrue(exp_res["expired"])
+        self.assertEqual(exp_res["reason"], "quote_expired")
+
 
 if __name__ == "__main__":
     unittest.main()

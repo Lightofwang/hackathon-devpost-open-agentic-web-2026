@@ -54,6 +54,18 @@ class AgentCreate(BaseModel):
     catalog: List[CatalogItem] = Field(default_factory=list)
 
 
+class AgentUpdate(BaseModel):
+    description: Optional[str] = None
+    capabilities: Optional[List[str]] = None
+    price_range: Optional[str] = None
+    hours: Optional[str] = None
+    catalog: Optional[List[CatalogItem]] = None
+
+
+class QuoteVerifyRequest(BaseModel):
+    quote: Dict[str, Any]
+
+
 class AgentSummary(BaseModel):
     id: str
     name: str

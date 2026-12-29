@@ -5,9 +5,10 @@ import datetime
 import hashlib
 import math
 import re
+import statistics
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from app.manifest import invoke_remote_endpoint
+from app.manifest import invoke_remote_endpoint, sign_quote_receipt
 from app.models import Agent, CatalogItem, Run, RunStep
 
 
@@ -17,8 +18,75 @@ def _is_finite_number(val: Any) -> bool:
     return math.isfinite(val)
 
 
+def parse_price_range(price_range: Optional[str]) -> Optional[Tuple[int, int]]:
+    """Parse merchant declared price_range like '¥50–¥500' into (min, max)."""
+    if not price_range:
+        return None
+    nums = [int(n) for n in re.findall(r"\d+", str(price_range))]
+    if len(nums) >= 2 and nums[0] > 0 and nums[1] >= nums[0]:
+        return nums[0], nums[1]
+    return None
+
+
+def detect_quote_outliers(
+    quotes: List[Dict[str, Any]],
+    peer_low_ratio: float = 0.35,
+    peer_high_ratio: float = 3.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Quarantine uncataloged bait-and-switch lowball or extreme markup quotes via peer median consensus.
+
+    Returns (clean_quotes, flagged_outliers). Quotes matched against the merchant's own
+    published catalog are exempted so legitimate low-cost services (e.g. ¥42 stationery)
+    are not falsely flagged. Requires >= 3 quotes to establish a reliable median.
+    """
+    valid_prices = [
+        float(q["unit_price"])
+        for q in quotes
+        if _is_finite_number(q.get("unit_price")) and float(q["unit_price"]) > 0
+    ]
+    if len(valid_prices) < 3:
+        return list(quotes), []
+
+    median_price = float(statistics.median(valid_prices))
+    if median_price <= 0:
+        return list(quotes), []
+
+    clean: List[Dict[str, Any]] = []
+    flagged: List[Dict[str, Any]] = []
+    for q in quotes:
+        up = float(q.get("unit_price", 0))
+        if q.get("catalog_matched") is True:
+            clean.append(q)
+            continue
+        if up < median_price * peer_low_ratio:
+            q["anomaly_flag"] = "suspicious_lowball"
+            q["anomaly_reason"] = (
+                f"单价 ¥{int(up) if up.is_integer() else up} 低于同行中位价 ¥{median_price:.0f} "
+                f"({int(peer_low_ratio * 100)}% 阈值)，疑似低价钓鱼报价"
+            )
+            flagged.append(q)
+        elif up > median_price * peer_high_ratio:
+            q["anomaly_flag"] = "extreme_markup"
+            q["anomaly_reason"] = (
+                f"单价 ¥{int(up) if up.is_integer() else up} 高于同行中位价 ¥{median_price:.0f} "
+                f"({peer_high_ratio:.1f}× 阈值)，疑似异常高价报价"
+            )
+            flagged.append(q)
+        else:
+            clean.append(q)
+
+    # Safety fallback: never leave zero selectable quotes if every node diverged
+    if not clean:
+        return list(quotes), []
+    return clean, flagged
+
+
 def validate_capability_result(
-    capability: str, params: Dict[str, Any], result: Any
+    capability: str,
+    params: Dict[str, Any],
+    result: Any,
+    agent: Optional[Agent] = None,
+    check_price_drift: bool = True,
 ) -> Tuple[bool, str]:
     """Validate remote capability response schema & sanity against poisoning/corruption.
 
@@ -66,6 +134,35 @@ def validate_capability_result(
 
         if not str(result.get("item") or "").strip():
             return False, "missing item name in quote"
+
+        if check_price_drift and agent is not None:
+            cat_entry = _find_catalog_entry(agent, str(result.get("item") or ""))
+            if cat_entry is not None:
+                listed = float(cat_entry.unit_price)
+                if unit_price < listed * 0.25:
+                    return (
+                        False,
+                        f"bait-and-switch lowball vs catalog ({unit_price} < 25% of listed {int(listed)})",
+                    )
+                if unit_price > listed * 3.5:
+                    return (
+                        False,
+                        f"extreme markup vs catalog ({unit_price} > 3.5x listed {int(listed)})",
+                    )
+            else:
+                pr = parse_price_range(getattr(agent, "price_range", None))
+                if pr is not None:
+                    min_p, max_p = pr
+                    if unit_price < min_p * 0.2:
+                        return (
+                            False,
+                            f"bait-and-switch below declared price_range ({unit_price} < 20% of ¥{min_p})",
+                        )
+                    if unit_price > max_p * 5.0:
+                        return (
+                            False,
+                            f"extreme markup above declared price_range ({unit_price} > 5x ¥{max_p})",
+                        )
         return True, ""
 
     if capability == "stock.check":
@@ -244,7 +341,10 @@ def _derive_price_from_item(agent: Agent, item: str) -> int:
 
 
 def execute_agent_capability(
-    agent: Agent, capability: str, params: Dict[str, Any]
+    agent: Agent,
+    capability: str,
+    params: Dict[str, Any],
+    enable_drift_guard: bool = True,
 ) -> Tuple[bool, int, Optional[Dict[str, Any]], Optional[str]]:
     """Execute a single capability on an agent using local rule engine or remote HTTP endpoint.
 
@@ -276,7 +376,13 @@ def execute_agent_capability(
         res_payload = remote_res.get("result")
         err_msg = remote_res.get("error")
         if ok:
-            valid, schema_err = validate_capability_result(capability, params, res_payload)
+            valid, schema_err = validate_capability_result(
+                capability,
+                params,
+                res_payload,
+                agent=agent,
+                check_price_drift=enable_drift_guard,
+            )
             if not valid:
                 return (
                     False,
@@ -330,6 +436,7 @@ def execute_agent_capability(
                 "merchant_id": agent.id,
                 "notes": f"{agent.name} 专供保障，营业时间 {agent.hours}",
             }
+            result = sign_quote_receipt(result)
 
         elif capability == "stock.check":
             item = str(params.get("item", "特选商品")).strip()
@@ -421,7 +528,12 @@ def execute_agent_capability(
         return (False, elapsed_ms, None, f"Execution failed: {str(e)}")
 
 
-def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Run:
+def run_orchestration(
+    registry,
+    scenario: str,
+    input_data: Dict[str, Any],
+    enable_quote_integrity: bool = True,
+) -> Run:
     """Run a multi-agent orchestration workflow and record all steps and results."""
     run_id = f"run-{scenario[:8]}-{int(time.time() * 1000) % 1000000:06d}"
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -530,6 +642,9 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         parallel_results = []
         recovered_agents: List[str] = []
         schema_rejections: List[Dict[str, str]] = []
+        price_drift_rejections: List[Dict[str, str]] = []
+        peer_outliers: List[Dict[str, Any]] = []
+        quote_receipts_issued = 0
         if invoke_targets:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(invoke_targets)) as pool:
                 future_map = {
@@ -538,6 +653,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                         ag,
                         "price.quote",
                         {"item": item, "quantity": quantity},
+                        enable_quote_integrity,
                     ): ag
                     for ag in invoke_targets
                 }
@@ -546,13 +662,42 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     ok, lat, res, err = fut.result()
                     parallel_results.append((ag, ok, lat, res, err))
 
+        # Run peer-consensus outlier guard across positive quotes before committing trust stats
+        outlier_by_id: Dict[str, Dict[str, Any]] = {}
+        if enable_quote_integrity:
+            raw_ok_quotes = [
+                {**res, "_agent_id": ag.id}
+                for ag, ok, _, res, _ in parallel_results
+                if ok and isinstance(res, dict) and _is_finite_number(res.get("unit_price"))
+            ]
+            _, flagged_list = detect_quote_outliers(raw_ok_quotes)
+            for fq in flagged_list:
+                fid = fq.pop("_agent_id", fq.get("merchant_id", ""))
+                outlier_by_id[fid] = fq
+                peer_outliers.append(
+                    {
+                        "agent_id": fid,
+                        "merchant": fq.get("merchant", fid),
+                        "unit_price": fq.get("unit_price"),
+                        "anomaly_flag": fq.get("anomaly_flag"),
+                        "anomaly_reason": fq.get("anomaly_reason"),
+                    }
+                )
+
         for ag, ok, lat, res, err in parallel_results:
             was_probe = ag.id in half_open_probes
-            registry.record_invocation(ag.id, ok, lat, was_probe=was_probe)
-            if was_probe and ok:
+            flagged_outlier = outlier_by_id.get(ag.id)
+            effective_ok = ok and (flagged_outlier is None)
+            registry.record_invocation(ag.id, effective_ok, lat, was_probe=was_probe)
+            if was_probe and effective_ok:
                 recovered_agents.append(ag.id)
-            if not ok and isinstance(err, str) and err.startswith("Schema validation rejected:"):
+            is_schema_rej = bool(
+                not ok and isinstance(err, str) and err.startswith("Schema validation rejected:")
+            )
+            if is_schema_rej:
                 schema_rejections.append({"agent_id": ag.id, "reason": err})
+                if "bait-and-switch" in err or "extreme markup" in err:
+                    price_drift_rejections.append({"agent_id": ag.id, "reason": err})
             if ok and isinstance(res, dict):
                 if "source_site" not in res:
                     res["source_site"] = "local-agentbazaar"
@@ -560,21 +705,38 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     res["shipping_fee"] = 0 if res.get("total", 0) >= 99 else 8
                 if "landed_total" not in res:
                     res["landed_total"] = int(res.get("total", 0)) + int(res["shipping_fee"])
-                if was_probe:
+                if res.get("quote_id") and res.get("quote_signature"):
+                    quote_receipts_issued += 1
+                if was_probe and effective_ok:
                     res["recovered_from_half_open"] = True
+                if flagged_outlier is not None:
+                    res["anomaly_flag"] = flagged_outlier["anomaly_flag"]
+                    res["anomaly_reason"] = flagged_outlier["anomaly_reason"]
             steps.append(
                 RunStep(
                     step=step_num,
                     agent_id=ag.id,
                     action="invoke_quote",
-                    status="success" if ok else "failed",
-                    detail=res if ok else {
-                        "error": err,
-                        "was_probe": was_probe,
-                        "schema_rejected": bool(
-                            isinstance(err, str) and err.startswith("Schema validation rejected:")
-                        ),
-                    },
+                    status="success" if effective_ok else "failed",
+                    detail=(
+                        res
+                        if effective_ok
+                        else (
+                            {
+                                "error": flagged_outlier["anomaly_reason"],
+                                "anomaly_flag": flagged_outlier["anomaly_flag"],
+                                "unit_price": flagged_outlier.get("unit_price"),
+                                "was_probe": was_probe,
+                                "peer_outlier_quarantined": True,
+                            }
+                            if flagged_outlier is not None
+                            else {
+                                "error": err,
+                                "was_probe": was_probe,
+                                "schema_rejected": is_schema_rej,
+                            }
+                        )
+                    ),
                     latency_ms=lat,
                     timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
@@ -583,14 +745,16 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             if ok and res:
                 quotes.append(res)
 
-        # Step Final: Compare and aggregate by stock sufficiency + landed total (subtotal + shipping)
-        in_stock_quotes = [q for q in quotes if q.get("in_stock", True)]
-        out_of_stock_filtered = len(quotes) - len(in_stock_quotes)
-        all_out_of_stock = bool(quotes and not in_stock_quotes)
-        ranked_pool = in_stock_quotes if in_stock_quotes else quotes
+        # Step Final: Compare and aggregate by anomaly-free + stock sufficiency + landed total
+        clean_quotes = [q for q in quotes if not q.get("anomaly_flag")]
+        in_stock_quotes = [q for q in clean_quotes if q.get("in_stock", True)]
+        out_of_stock_filtered = len(clean_quotes) - len(in_stock_quotes)
+        all_out_of_stock = bool(clean_quotes and not in_stock_quotes)
+        ranked_pool = in_stock_quotes if in_stock_quotes else (clean_quotes if clean_quotes else quotes)
         ranked_pool.sort(key=lambda q: (q.get("landed_total", q["total"]), q["total"]))
         quotes.sort(
             key=lambda q: (
+                bool(q.get("anomaly_flag")),
                 not q.get("in_stock", True),
                 q.get("landed_total", q["total"]),
                 q["total"],
@@ -604,6 +768,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
         best_shipping = best.get("shipping_fee", 0) if best else 0
         shipping_saved_cny = max(0, max_shipping - best_shipping) if best and len(ranked_pool) >= 2 else 0
         ship_text = "包邮" if best_shipping == 0 else f"含运费 ¥{best_shipping}"
+        outlier_msg = f"，隔离异常报价 {len(peer_outliers)} 家" if peer_outliers else ""
         steps.append(
             RunStep(
                 step=step_num,
@@ -612,7 +777,7 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                 status="success" if best else "failed",
                 detail={
                     "message": (
-                        f"完成到手价汇总：已对比 {len(quotes)} 家报价（剔除缺货 {out_of_stock_filtered} 家），最低实付 ¥{best_landed}（{ship_text}）来自 '{best['merchant']}'，较最高省 ¥{savings_cny}"
+                        f"完成到手价汇总：已对比 {len(quotes)} 家报价（剔除缺货 {out_of_stock_filtered} 家{outlier_msg}），最低实付 ¥{best_landed}（{ship_text}）来自 '{best['merchant']}'，较最高省 ¥{savings_cny}"
                         if best
                         else "未获取到有效报价"
                     ),
@@ -626,6 +791,9 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
                     "half_open_probes": half_open_probes,
                     "recovered_agents": recovered_agents,
                     "schema_rejections": schema_rejections,
+                    "price_drift_rejections": price_drift_rejections,
+                    "peer_outliers": peer_outliers,
+                    "quote_receipts_issued": quote_receipts_issued,
                     "blocked_agents": blocked_agents,
                 },
                 latency_ms=5,
@@ -646,6 +814,9 @@ def run_orchestration(registry, scenario: str, input_data: Dict[str, Any]) -> Ru
             "half_open_probes": half_open_probes,
             "recovered_agents": recovered_agents,
             "schema_rejections": schema_rejections,
+            "price_drift_rejections": price_drift_rejections,
+            "peer_outliers": peer_outliers,
+            "quote_receipts_issued": quote_receipts_issued,
             "blocked_agents": blocked_agents,
             "summary": f"比价完成！最低到手价为 ¥{best_landed}（商品 ¥{best['total']} + 运费 ¥{best_shipping}，来自 {best['merchant']}）"
             if best
