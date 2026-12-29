@@ -33,11 +33,11 @@ Key endpoints once running:
 - **Interactive OpenAPI Docs**: `http://localhost:8000/docs`
 
 ### 60-Second Interactive Walkthrough
-1. **Publish & Catalog (`发布智能体门面`)**: Click **“+ 发布智能体门面”**, optionally enter signature items (`商品名:单价:库存`), and publish to `/.well-known/agent-network.json`; click any card's catalog chips in the detail modal to test-invoke real merchant pricing and stock.
-2. **Marketplace, Re-Verification & Canary Recovery (`智能体集市`)**: Filter by capability or sort by trust/latency in the left sidebar; click any card to inspect its 3-signal trust breakdown, `circuit_state` (`closed` / `half_open` / `open` with exponential backoff multiplier & countdown), operating hours, click **“重新验真”** (`POST /api/agents/{id}/verify`) to re-check live manifest signature consistency, or click **“主动探测”** (`POST /api/agents/{id}/probe`) to run a safe read-only canary probe and restore a recovered merchant immediately.
+1. **Publish, Catalog & Storefront Updates (`发布智能体门面` / `编辑目录与营业时间`)**: Click **“+ 发布智能体门面”**, optionally enter signature items (`商品名:单价:库存`), and publish to `/.well-known/agent-network.json`; open any card to click catalog chips, inspect its `catalog_digest` hash, or update prices/stock/hours via **“编辑目录与营业时间”** (`PATCH /api/agents/{id}`) without resetting endpoint verification.
+2. **Marketplace, Re-Verification & Canary Recovery (`智能体集市`)**: Filter by capability or sort by trust/latency in the left sidebar; click any card to inspect its 3-signal trust breakdown, `circuit_state` (`closed` / `half_open` / `open` with exponential backoff multiplier & countdown), click **“重新验真”** (`POST /api/agents/{id}/verify`), or click **“主动探测”** (`POST /api/agents/{id}/probe`) to run a safe read-only canary probe and restore a recovered merchant immediately.
 3. **Low-Trust Risk Gate**: Register an agent with an unverified external endpoint (e.g. `http://127.0.0.1:59999/invoke`) or sort trust ascending; invoking a low-trust, unverified, or circuit-broken node triggers the risk confirmation modal.
-4. **In-Browser Runtime (`协同演示台`)**: Keep `/.well-known/agent-network.json` (or paste a Partner Site B URL), run `compare-price` (ranks in-stock quotes by **landed total = subtotal + shipping**, free shipping >= ¥99) / `track-order` (try `ORD-TEA-5541` or `ORD-CAFE-1082` prefix routing) / `book-appointment` (try an out-of-hours slot like `今晚 23:00` to see operating-hours validation), and test **Pause (`暂停`)**, **Step (`单步`)**, and **Takeover (`接管`)**.
-5. **Trust Board (`信任榜单`)**: Inspect the sorted leaderboard (with verification reason and circuit state) and the pure-SVG historical trust & latency curves populated from SQLite `invocation_logs`.
+4. **In-Browser Runtime & Audit Ledger (`协同演示台`)**: Keep `/.well-known/agent-network.json` (or paste a Partner Site B URL), run `compare-price` (landed total + shipping + bait-and-switch outlier quarantine + signed `ABQ-...` quote receipts) / `track-order` / `book-appointment`, test **Pause / Step / Takeover**, and scroll to **最近协作证据账本** (`GET /api/runs`) to replay historical runs with blocked/rejected/outlier counters.
+5. **Trust Board & Receipt Verifier (`信任榜单` / `跨站互联` / `系统设置`)**: Inspect the pure-SVG trust curve (with the dashed `80` safety threshold) and `catalog_digest` chips; test **报价收据防篡改核验** (`POST /api/quotes/verify`) with one-click “填充最新报价” vs “模拟篡改金额”; copy the `<link rel="agent-network">` storefront embed tag in **系统设置**.
 
 ---
 
@@ -55,10 +55,10 @@ Key endpoints once running:
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-Expected: **45 tests OK** (`test_api.py`, `test_engine.py`, `test_trust.py`), running in isolated temporary SQLite databases (never mutating `data/agentbazaar.db`), including exponential backoff, schema poisoning guards, canary recovery probes, zero-emoji inline SVG, and SSR hydration checks.
+Expected: **54 tests OK** (`test_api.py`, `test_engine.py`, `test_trust.py`), running in isolated temporary SQLite databases (never mutating `data/agentbazaar.db`), including bait-and-switch drift & peer outlier guards, HMAC quote receipt verification/tamper/expiry, `catalog_digest`, `PATCH /api/agents/{id}`, `GET /api/runs`, exponential backoff, canary probes, zero-emoji inline SVG, and SSR hydration checks.
 
 ### Verify the Controlled Experiment
 ```bash
 python3 experiment.py
 ```
-This spins up an isolated temporary SQLite database and a real local `ThreadingHTTPServer` simulating 6 degraded/unverified/brownout/transient-recovery/price-poisoning external merchant endpoints alongside the 6 verified seed merchants, then runs the exact same 120 benchmark tasks across **Stronger Parallel Baseline**, **Ablation: AgentBazaar Fixed-Cooldown**, and **AgentBazaar Full (Exponential Backoff + Schema Guard)** and writes the measured output (including `p50`, `p95`, `p99`, valid landed cost, `poisoned_quotes_selected`, `schema_rejections`, `wasted_brownout_probes`, `wasted_poison_probes`, `backoff_max_multiplier`, and recoveries) to `experiment_results.json`.
+This spins up an isolated temporary SQLite database and a real local `ThreadingHTTPServer` simulating 8 degraded/unverified/brownout/transient-recovery/negative-poison/positive-bait-and-switch/extreme-markup external merchant endpoints alongside the 6 verified seed merchants, then runs the exact same 160 benchmark tasks across **Stronger Parallel Baseline**, **Ablation 1: Schema-Only (`unit_price > 0`, no drift/outlier guard)**, **Ablation 2: Quote Integrity + Fixed Cooldown**, and **AgentBazaar Full (Quote Integrity + Exponential Backoff + Signed Receipts)**, writing measured results to `experiment_results.json`.
