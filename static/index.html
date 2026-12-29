@@ -374,10 +374,9 @@
             </div>
 
             <div class="nl-intent-box">
-              <label for="play-nl-input" style="font-size:0.825rem; font-weight:600; display:block; margin-bottom:0.35rem;">
-                自然语言指令（可选，配置 BYO LLM 后由大模型理解并生成回复）
-              </label>
+              <label for="play-nl-input">自然语言指令（可选）</label>
               <input type="text" id="play-nl-input" class="form-input" placeholder="例：比价 2 份龙井 250g，找最低到手价">
+              <small class="form-helper">配置 BYO LLM 后由大模型解析意图并生成回复，否则使用本地规则引擎</small>
             </div>
 
             <div id="scenario-form-container">
@@ -500,6 +499,38 @@
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- Recent Multi-Agent Run Evidence Ledger -->
+      <div class="panel-card section-gap-top" id="recent-runs-card">
+        <div class="runs-ledger-header">
+          <div>
+            <h3 class="panel-title" style="margin-bottom:0.15rem;">
+              <svg class="icon-svg title-icon"><use href="#icon-file-text"/></svg> 最近协作证据账本 (Audit &amp; Replay Ledger)
+            </h3>
+            <p class="small-text" style="margin-bottom:0;">持久化记录每次后端协作的熔断拦截、Schema 拒收、异常低价隔离与签名收据编号，支持一键回放。</p>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" onclick="app.loadRecentRuns()">
+            <svg class="icon-svg"><use href="#icon-refresh"/></svg> 刷新记录
+          </button>
+        </div>
+        <div class="runs-table-wrap">
+          <table class="trust-table runs-table">
+            <thead>
+              <tr>
+                <th>Run ID / 时间</th>
+                <th>场景</th>
+                <th>状态与步骤</th>
+                <th>风控证据（熔断 / 拒收 / 隔离 / 恢复）</th>
+                <th>报价收据</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="recent-runs-body">
+              <tr><td colspan="6" class="small-text" style="text-align:center; padding:1.25rem;">切换至演示台后自动加载最近运行记录</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -626,6 +657,35 @@
           </div>
         </div>
       </div>
+
+      <!-- Quote Receipt Cryptographic Verifier -->
+      <div class="cross-site-card section-gap-top" id="quote-verifier-card">
+        <div class="runs-ledger-header" style="margin-bottom:0.85rem;">
+          <div>
+            <h3 class="panel-title" style="margin-bottom:0.15rem;">
+              <svg class="icon-svg title-icon"><use href="#icon-lock"/></svg> 报价收据防篡改核验 (HMAC-SHA256 Receipt Verifier)
+            </h3>
+            <p class="small-text" style="margin-bottom:0;">粘贴任意 <code>price.quote</code> 响应 JSON，核验单价、总价、运费与有效期是否与商家签发的收据一致（本地演示 HMAC 完整性摘要）。</p>
+          </div>
+          <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="app.fillLatestQuoteReceipt(false)">填充最新报价</button>
+            <button type="button" class="btn btn-outline btn-sm" onclick="app.fillLatestQuoteReceipt(true)">模拟篡改金额</button>
+          </div>
+        </div>
+        <textarea id="quote-verify-input" class="form-input quote-verify-textarea" rows="7" placeholder='{
+  "quote_id": "ABQ-XXXXXXXX",
+  "merchant_id": "shop-tea-001",
+  "unit_price": 122, "quantity": 2, "total": 244,
+  "shipping_fee": 0, "landed_total": 244, "currency": "CNY",
+  "quote_signature": "hmac-sha256:..."
+}'></textarea>
+        <div class="form-actions-inline" style="margin-top:0.75rem;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-verify-quote-receipt" onclick="app.verifyPastedQuoteReceipt()">
+            <svg class="icon-svg"><use href="#icon-shield"/></svg> 校验 HMAC 签名
+          </button>
+          <div id="quote-verify-result" class="quote-verify-result" style="display:none;"></div>
+        </div>
+      </div>
     </section>
 
     <!-- View: Settings -->
@@ -692,6 +752,22 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <!-- Small Merchant Site Embed Snippet -->
+      <div class="settings-card section-gap-top" id="merchant-embed-card">
+        <div class="runs-ledger-header" style="margin-bottom:0.75rem;">
+          <div>
+            <h3 class="panel-title" style="margin-bottom:0.15rem;">
+              <svg class="icon-svg title-icon"><use href="#icon-file-text"/></svg> 小商家网站一键接入片段
+            </h3>
+            <p class="small-text" style="margin-bottom:0;">无需研发团队，将以下标签贴入商家现有网站 <code>&lt;head&gt;</code>，外部 AI 智能体即可自动发现并验证您的智能体门面清单。</p>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" onclick="app.copyEmbedSnippet()">
+            <svg class="icon-svg"><use href="#icon-file-text"/></svg> 复制接入代码
+          </button>
+        </div>
+        <pre class="snippet-code" id="merchant-embed-code"></pre>
       </div>
     </section>
 
@@ -844,8 +920,34 @@
             <span>中位延迟: <strong id="modal-stat-p50">210ms</strong></span>
             <span>价格区间: <strong id="modal-stat-price">¥50–¥500</strong></span>
             <span>营业时间: <strong id="modal-stat-hours">09:00–21:00</strong></span>
+            <span>目录摘要: <strong class="mono-id" id="modal-stat-digest">—</strong></span>
           </div>
           <div id="modal-agent-catalog" class="catalog-preview-row" style="display:none;"></div>
+          <div class="storefront-edit-bar">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-storefront" onclick="app.toggleStorefrontEditor()">
+              <svg class="icon-svg"><use href="#icon-sliders"/></svg> 编辑目录与营业时间
+            </button>
+          </div>
+          <div id="edit-storefront-panel" class="storefront-edit-panel" style="display:none;">
+            <div class="form-row">
+              <div class="form-group col-half">
+                <label for="edit-agent-price">价格区间</label>
+                <input type="text" id="edit-agent-price" class="form-input" placeholder="¥50–¥500">
+              </div>
+              <div class="form-group col-half">
+                <label for="edit-agent-hours">营业时间</label>
+                <input type="text" id="edit-agent-hours" class="form-input" placeholder="09:00–21:00">
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="edit-agent-catalog">更新上架目录（每行：<code>商品名:单价:库存:单位</code>）</label>
+              <textarea id="edit-agent-catalog" class="form-input" rows="3"></textarea>
+            </div>
+            <div class="form-actions-inline" style="margin-top:0.5rem;">
+              <button type="button" class="btn btn-primary btn-sm" onclick="app.saveStorefrontUpdate()">保存并更新清单摘要</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="app.toggleStorefrontEditor(false)">取消</button>
+            </div>
+          </div>
         </div>
 
         <!-- Interactive Test Invoke Form -->

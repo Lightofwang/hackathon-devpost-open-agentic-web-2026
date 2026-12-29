@@ -455,6 +455,12 @@ class TestAPIEndpoints(unittest.TestCase):
             "initial-agents-data",
             "stat-verified-count",
             "stat-open-circuits",
+            "recent-runs-card",
+            "quote-verifier-card",
+            "merchant-embed-card",
+            "edit-storefront-panel",
+            "btn-edit-storefront",
+            "btn-verify-quote-receipt",
         ]
         for elem_id in required_ids:
             self.assertIn(elem_id, html)

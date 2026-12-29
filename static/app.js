@@ -48,6 +48,7 @@ const app = {
     // External site state
     externalSiteData: null,
     demoPartnerData: null,
+    latestBestQuote: null,
   },
 
   escapeHtml(val) {
@@ -97,6 +98,7 @@ const app = {
   async init() {
     this.bindEvents();
     this.loadLLMSettings();
+    this.renderMerchantEmbedSnippet();
 
     const crossUrl = document.getElementById('cross-site-url');
     if (crossUrl && (!crossUrl.value || crossUrl.value === 'http://localhost:8000') && window.location.origin.startsWith('http')) {
@@ -155,6 +157,10 @@ const app = {
 
     if (tabId === 'trust') {
       this.renderTrustBoard();
+    } else if (tabId === 'playground') {
+      this.loadRecentRuns();
+    } else if (tabId === 'settings') {
+      this.renderMerchantEmbedSnippet();
     }
     if (window.location.hash !== `#${tabId}`) {
       history.replaceState(null, '', tabId === 'market' ? window.location.pathname : `#${tabId}`);
@@ -403,6 +409,12 @@ const app = {
     document.getElementById('modal-stat-price').innerText = agent.price_range;
     const hoursEl = document.getElementById('modal-stat-hours');
     if (hoursEl) hoursEl.innerText = agent.hours || '09:00–21:00';
+    const digestEl = document.getElementById('modal-stat-digest');
+    if (digestEl) {
+      const dg = agent.catalog_digest || '';
+      digestEl.innerText = dg ? `${dg.slice(0, 17)}…` : '—';
+      digestEl.title = dg;
+    }
 
     const verifySummary = document.getElementById('modal-verify-summary');
     if (verifySummary) {
@@ -472,10 +484,81 @@ const app = {
       select.innerHTML = agent.capabilities.map(c => `<option value="${this.escapeHtml(c)}">${this.escapeHtml(c)}</option>`).join('');
       this.onInvokeCapChange(agent.capabilities[0]);
 
+      const editPanel = document.getElementById('edit-storefront-panel');
+      if (editPanel) editPanel.style.display = 'none';
+      const editPrice = document.getElementById('edit-agent-price');
+      const editHours = document.getElementById('edit-agent-hours');
+      const editCatalog = document.getElementById('edit-agent-catalog');
+      if (editPrice) editPrice.value = agent.price_range || '';
+      if (editHours) editHours.value = agent.hours || '';
+      if (editCatalog) {
+        editCatalog.value = (agent.catalog || [])
+          .map(c => `${c.item}: ${c.unit_price}: ${c.stock}: ${c.unit || '份'}`)
+          .join('\n');
+      }
+
       document.getElementById('invoke-result-container').style.display = 'none';
       document.getElementById('modal-agent-detail').classList.add('active');
     } catch (err) {
       this.showToast(`无法加载智能体详情: ${err.message}`, 'error');
+    }
+  },
+
+  toggleStorefrontEditor(forceShow = null) {
+    const panel = document.getElementById('edit-storefront-panel');
+    if (!panel) return;
+    const next = forceShow === null ? panel.style.display === 'none' : Boolean(forceShow);
+    panel.style.display = next ? 'block' : 'none';
+  },
+
+  async saveStorefrontUpdate() {
+    if (!this.state.selectedAgent) return;
+    const price_range = document.getElementById('edit-agent-price')?.value.trim();
+    const hours = document.getElementById('edit-agent-hours')?.value.trim();
+    const rawCatalog = (document.getElementById('edit-agent-catalog')?.value || '').trim();
+    const catalog = [];
+    if (rawCatalog) {
+      for (const line of rawCatalog.split('\n')) {
+        const clean = line.trim();
+        if (!clean) continue;
+        const parts = clean.split(/[:：]/).map(s => s.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          const unit_price = parseInt(parts[1].replace(/[^\d]/g, ''), 10);
+          const stock = parts[2] !== undefined ? parseInt(parts[2].replace(/[^\d]/g, ''), 10) : 20;
+          const unit = parts[3] || '份';
+          if (!Number.isNaN(unit_price) && unit_price > 0) {
+            catalog.push({ item: parts[0], unit_price, stock: Number.isNaN(stock) ? 20 : stock, unit });
+          }
+        }
+      }
+    }
+    try {
+      const updated = await this.api(`/api/agents/${this.state.selectedAgent.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ price_range, hours, catalog })
+      });
+      this.state.selectedAgent = updated;
+      this._syncDetailTrustUI(updated);
+      this.toggleStorefrontEditor(false);
+      await this.fetchAgents();
+      const catalogBox = document.getElementById('modal-agent-catalog');
+      if (catalogBox) {
+        const items = updated.catalog || [];
+        if (items.length > 0) {
+          catalogBox.style.display = 'flex';
+          catalogBox.innerHTML = `<span style="color:var(--text-muted); font-weight:600;">上架商品（点击试查价）:</span>` +
+            items.map(c => `
+              <button type="button" class="catalog-chip" onclick="app.prefillCatalogInvoke('${this.escapeHtml(c.item)}')">
+                ${this.escapeHtml(c.item)} · ¥${this.escapeHtml(c.unit_price)} (${this.escapeHtml(c.stock)}${this.escapeHtml(c.unit || '份')})
+              </button>
+            `).join('');
+        } else {
+          catalogBox.style.display = 'none';
+        }
+      }
+      this.showToast(`目录与营业时间已更新，新清单摘要 ${updated.catalog_digest.slice(0, 17)}…`, 'ok');
+    } catch (err) {
+      this.showToast(`更新门面失败: ${err.message}`, 'error');
     }
   },
 
@@ -1417,15 +1500,40 @@ const app = {
 
         await this.waitStepGate();
 
-        const inStockQuotes = quotes.filter(q => q.in_stock !== false);
-        const outOfStockFiltered = quotes.length - inStockQuotes.length;
-        const rankedPool = inStockQuotes.length ? inStockQuotes : quotes;
+        // Mirror backend peer-consensus outlier guard for uncataloged positive quotes
+        const peerOutliers = [];
+        if (quotes.length >= 3) {
+          const sortedPrices = quotes.map(q => Number(q.unit_price || 0)).filter(p => p > 0).sort((a, b) => a - b);
+          const mid = sortedPrices.length % 2 === 1
+            ? sortedPrices[(sortedPrices.length - 1) / 2]
+            : (sortedPrices[sortedPrices.length / 2 - 1] + sortedPrices[sortedPrices.length / 2]) / 2;
+          for (const q of quotes) {
+            if (q.catalog_matched === true || mid <= 0) continue;
+            const up = Number(q.unit_price || 0);
+            if (up < mid * 0.35) {
+              q.anomaly_flag = 'suspicious_lowball';
+              q.anomaly_reason = `单价 ¥${up} 低于同行中位价 ¥${Math.round(mid)} (35% 阈值)`;
+              peerOutliers.push(q);
+            } else if (up > mid * 3.0) {
+              q.anomaly_flag = 'extreme_markup';
+              q.anomaly_reason = `单价 ¥${up} 高于同行中位价 ¥${Math.round(mid)} (3.0× 阈值)`;
+              peerOutliers.push(q);
+            }
+          }
+        }
+
+        const cleanQuotes = quotes.filter(q => !q.anomaly_flag);
+        const inStockQuotes = cleanQuotes.filter(q => q.in_stock !== false);
+        const outOfStockFiltered = cleanQuotes.length - inStockQuotes.length;
+        const rankedPool = inStockQuotes.length ? inStockQuotes : (cleanQuotes.length ? cleanQuotes : quotes);
         rankedPool.sort((a, b) => (a.landed_total ?? a.total) - (b.landed_total ?? b.total) || a.total - b.total);
         quotes.sort((a, b) =>
+          (a.anomaly_flag ? 1 : 0) - (b.anomaly_flag ? 1 : 0) ||
           (a.in_stock === false ? 1 : 0) - (b.in_stock === false ? 1 : 0) ||
           (a.landed_total ?? a.total) - (b.landed_total ?? b.total)
         );
         const best = rankedPool[0] || null;
+        if (best) this.state.latestBestQuote = best;
         const bestLanded = best ? (best.landed_total ?? best.total) : 0;
         const worstLanded = rankedPool.length ? Math.max(...rankedPool.map(q => q.landed_total ?? q.total)) : 0;
         const savingsCny = best && rankedPool.length >= 2 ? Math.max(0, worstLanded - bestLanded) : 0;
@@ -1439,13 +1547,14 @@ const app = {
           status: best ? 'success' : 'failed',
           detail: {
             message: best
-              ? `到手价汇总完成：已对比 ${quotes.length} 家（缺货过滤 ${outOfStockFiltered} 家），最低实付 ¥${bestLanded}（${(best.shipping_fee ?? 0) === 0 ? '包邮' : `含运费 ¥${best.shipping_fee}`}，${best.merchant}，省 ¥${savingsCny}）`
+              ? `到手价汇总完成：已对比 ${quotes.length} 家（缺货过滤 ${outOfStockFiltered} 家${peerOutliers.length ? `，隔离异常报价 ${peerOutliers.length} 家` : ''}），最低实付 ¥${bestLanded}（${(best.shipping_fee ?? 0) === 0 ? '包邮' : `含运费 ¥${best.shipping_fee}`}，${best.merchant}，省 ¥${savingsCny}）`
               : '未收到有效报价',
             lowest_total: best ? best.total : 0,
             lowest_landed_total: bestLanded,
             savings_cny: savingsCny,
             shipping_saved_cny: shippingSavedCny,
-            out_of_stock_filtered: outOfStockFiltered
+            out_of_stock_filtered: outOfStockFiltered,
+            peer_outliers: peerOutliers
           },
           latency_ms: 4
         });
@@ -1459,6 +1568,7 @@ const app = {
           savings_cny: savingsCny,
           shipping_saved_cny: shippingSavedCny,
           out_of_stock_filtered: outOfStockFiltered,
+          peer_outliers: peerOutliers,
           summary: best
             ? `比价完成！最低到手价为 ¥${bestLanded}（商品 ¥${best.total} + 运费 ¥${best.shipping_fee ?? 0}，来自 ${best.merchant}）`
             : '未能获取有效报价'
@@ -1650,6 +1760,7 @@ const app = {
     document.getElementById('result-status-badge').style.display = 'inline-flex';
     this.renderResultDashboard();
     this.fetchAgents();
+    this.loadRecentRuns();
   },
 
   appendTimelineStep(step, count) {
@@ -1755,15 +1866,17 @@ const app = {
       const rows = quotes.map(q => {
         const landed = q.landed_total ?? q.total;
         const ship = q.shipping_fee ?? 0;
-        const isBest = best && q.merchant_id === best.merchant_id && q.in_stock !== false;
-        const rowClass = isBest ? 'best-row' : (q.in_stock === false ? 'oos-row' : '');
-        const statusCell = q.in_stock === false
-          ? `<span class="badge badge-danger">库存不足 (${q.stock_qty ?? 0})</span>`
-          : (isBest
-              ? `<span class="badge badge-success">最优到手价</span>`
-              : (q.recovered_from_half_open
-                  ? `<span class="badge badge-warning">半开恢复</span>`
-                  : `<span class="mono-meta">现货 (${q.stock_qty ?? '—'})</span>`));
+        const isBest = best && q.merchant_id === best.merchant_id && q.in_stock !== false && !q.anomaly_flag;
+        const rowClass = q.anomaly_flag ? 'anomaly-row' : (isBest ? 'best-row' : (q.in_stock === false ? 'oos-row' : ''));
+        const statusCell = q.anomaly_flag
+          ? `<span class="badge badge-danger" title="${this.escapeHtml(q.anomaly_reason || '')}">异常隔离</span>`
+          : (q.in_stock === false
+              ? `<span class="badge badge-danger">库存不足 (${q.stock_qty ?? 0})</span>`
+              : (isBest
+                  ? `<span class="badge badge-success">最优到手价</span>`
+                  : (q.recovered_from_half_open
+                      ? `<span class="badge badge-warning">半开恢复</span>`
+                      : `<span class="mono-meta">现货 (${q.stock_qty ?? '—'})</span>`)));
         return `
           <tr class="${rowClass}">
             <td>
@@ -1778,8 +1891,24 @@ const app = {
         `;
       }).join('');
 
+      const outlierCount = (res.peer_outliers || []).length;
+      const schemaRejCount = (res.schema_rejections || []).length;
+      const guardBanner = (outlierCount || schemaRejCount)
+        ? `<div class="risk-warning-banner" style="padding:0.65rem 0.85rem; font-size:0.8rem;">
+             <strong>安全防线生效：</strong>已拦截 Schema/价差异常 ${schemaRejCount} 次，隔离同行偏离异常报价 ${outlierCount} 家。
+           </div>`
+        : '';
+
+      const receiptStrip = best && best.quote_id
+        ? `<div class="quote-receipt-strip">
+             <span class="inline-icon-heading tabular">${ICON_SVG('lock')} 收据 <code>${this.escapeHtml(best.quote_id)}</code></span>
+             <button type="button" class="btn btn-outline btn-sm" onclick="app.jumpToVerifyBestQuote()">核验 HMAC 签名</button>
+           </div>`
+        : '';
+
       container.innerHTML = `
         ${llmBanner}
+        ${guardBanner}
         <div class="best-quote-banner">
           <span class="inline-icon-heading" style="font-size:0.85rem; color:#065f46; font-weight:600;">
             ${ICON_SVG('award')} 最优到手价商家: ${best ? this.escapeHtml(best.merchant) : '无'}
@@ -1790,6 +1919,7 @@ const app = {
           </p>
           ${savingsBadge}
         </div>
+        ${receiptStrip}
 
         <table class="quote-table">
           <thead>
@@ -1901,6 +2031,7 @@ const app = {
                 <strong>${this.escapeHtml(agent.name)}</strong>
                 <br><span class="mono-id">${this.escapeHtml(agent.id)}</span>
                 <div class="verify-reason-chip">${this.escapeHtml(this.verifyReasonLabel(agent.verify_reason))}</div>
+                ${agent.catalog_digest ? `<span class="digest-chip" title="${this.escapeHtml(agent.catalog_digest)}">${this.escapeHtml(agent.catalog_digest.slice(0, 15))}…</span>` : ''}
               </div>
             </div>
           </td>
@@ -1916,21 +2047,21 @@ const app = {
                 <div class="mini-bar-track">
                   <div class="mini-bar-fill fill-green" style="width:${(bk.verifiable / 30) * 100}%;"></div>
                 </div>
-                <span>${bk.verifiable}</span>
+                <span class="mini-bar-val">${bk.verifiable}</span>
               </div>
               <div class="mini-bar-row">
                 <span class="mini-bar-lbl">成功 40:</span>
                 <div class="mini-bar-track">
                   <div class="mini-bar-fill fill-blue" style="width:${(bk.success_rate / 40) * 100}%;"></div>
                 </div>
-                <span>${bk.success_rate}</span>
+                <span class="mini-bar-val">${bk.success_rate}</span>
               </div>
               <div class="mini-bar-row">
                 <span class="mini-bar-lbl">延迟 30:</span>
                 <div class="mini-bar-track">
                   <div class="mini-bar-fill fill-amber" style="width:${(bk.latency / 30) * 100}%;"></div>
                 </div>
-                <span>${bk.latency}</span>
+                <span class="mini-bar-val">${bk.latency}</span>
               </div>
             </div>
           </td>
@@ -1979,8 +2110,8 @@ const app = {
     const W = 560;
     const H = 190;
     const padL = 44;
-    const padR = 18;
-    const padT = 18;
+    const padR = 20;
+    const padT = 24;
     const padB = 30;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
@@ -2008,13 +2139,28 @@ const app = {
       <text x="${padL - 8}" y="${g.y + 4}" text-anchor="end" fill="#6b7280" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">${g.label}</text>
     `).join('');
 
+    // Draw 80-pt safety threshold marker when plotting trust score (0-100)
+    let thresholdLine = '';
+    if (!statuses && minY === 0 && maxY === 100) {
+      const ty = padT + plotH - (0.8 * plotH);
+      thresholdLine = `
+        <line x1="${padL}" y1="${ty.toFixed(1)}" x2="${W - padR}" y2="${ty.toFixed(1)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.2" opacity="0.65"/>
+        <text x="${W - padR}" y="${(ty - 4).toFixed(1)}" text-anchor="end" fill="#047857" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">安全线 80</text>
+      `;
+    }
+
+    const showLabelAt = (idx) => {
+      if (coords.length <= 8) return true;
+      return idx === 0 || idx === coords.length - 1 || idx === Math.round((coords.length - 1) / 2);
+    };
+
     const dots = coords.map((p, idx) => {
       const dotColor = statuses ? (p.ok ? '#10b981' : '#ef4444') : strokeColor;
       return `
         <circle cx="${p.x}" cy="${p.y}" r="4" fill="${dotColor}" stroke="#ffffff" stroke-width="1.6">
           <title>样本 #${idx + 1}: ${p.val}</title>
         </circle>
-        ${idx === 0 || idx === coords.length - 1 || idx === Math.floor(coords.length / 2)
+        ${showLabelAt(idx)
           ? `<text x="${p.x}" y="${H - 8}" text-anchor="middle" fill="#6b7280" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">#${idx + 1}</text>`
           : ''}
       `;
@@ -2022,7 +2168,8 @@ const app = {
 
     svgEl.innerHTML = `
       ${gridLines}
-      <polygon points="${areaPts}" fill="${fillColor}" opacity="0.22" />
+      ${thresholdLine}
+      <polygon points="${areaPts}" fill="${fillColor}" opacity="0.18" />
       <polyline fill="none" stroke="${strokeColor}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="${linePts}" />
       ${dots}
     `;
@@ -2398,6 +2545,150 @@ const app = {
 
   openExportManifest() {
     window.open('/.well-known/agent-network.json', '_blank');
+  },
+
+  // Recent Runs Audit Ledger & Replay
+  async loadRecentRuns() {
+    const tbody = document.getElementById('recent-runs-body');
+    if (!tbody) return;
+    try {
+      const res = await this.api('/api/runs?limit=10');
+      const runs = res.runs || [];
+      if (runs.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="6" class="small-text" style="text-align:center; padding:1.25rem;">暂无后端协作记录；可通过 REST API <code>POST /api/runs</code> 或运行演示任务后在此回放证据。</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = runs.map(r => {
+        const ts = r.created_at ? new Date(r.created_at).toLocaleString('zh-CN', { hour12: false }) : '—';
+        return `
+          <tr>
+            <td><code class="mono-id">${this.escapeHtml(r.run_id)}</code><br><span class="mono-meta">${this.escapeHtml(ts)}</span></td>
+            <td><span class="cap-badge">${this.escapeHtml(r.scenario)}</span></td>
+            <td class="tabular"><span class="badge ${r.status === 'completed' ? 'badge-success' : 'badge-warning'}">${this.escapeHtml(r.status)}</span> · ${r.steps_count} 步</td>
+            <td class="tabular">熔断 ${r.blocked_count} · 拒收 ${r.schema_rejection_count} · 隔离 ${r.outlier_count} · 恢复 ${r.recovered_count}</td>
+            <td>${r.quote_receipt_id ? `<code class="mono-id">${this.escapeHtml(r.quote_receipt_id)}</code>` : '<span class="mono-meta">—</span>'}</td>
+            <td><button type="button" class="btn btn-outline btn-sm" onclick="app.replayRun('${this.escapeHtml(r.run_id)}')">回放</button></td>
+          </tr>
+        `;
+      }).join('');
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="6" class="small-text" style="text-align:center; color:#b91c1c;">加载账本失败: ${this.escapeHtml(err.message)}</td></tr>`;
+    }
+  },
+
+  async replayRun(runId) {
+    try {
+      const run = await this.api(`/api/runs/${encodeURIComponent(runId)}`);
+      this.state.runSteps = run.steps || [];
+      this.state.currentRunResult = run.result || null;
+      if (run.result?.best_quote?.quote_signature) {
+        this.state.latestBestQuote = run.result.best_quote;
+      }
+      const list = document.getElementById('timeline-list');
+      if (list) list.innerHTML = '';
+      this.state.runSteps.forEach((s, idx) => this.appendTimelineStep(s, idx + 1));
+      this.updateMetrics();
+      const badge = document.getElementById('result-status-badge');
+      if (badge) badge.style.display = 'inline-flex';
+      this.renderResultDashboard();
+      this.showToast(`已回放运行证据 ${runId}（${this.state.runSteps.length} 步）`, 'ok');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      this.showToast(`回放失败: ${err.message}`, 'error');
+    }
+  },
+
+  // Quote Receipt Verifier Helpers
+  jumpToVerifyBestQuote() {
+    this.switchTab('cross-site');
+    this.fillLatestQuoteReceipt(false);
+    this.verifyPastedQuoteReceipt();
+  },
+
+  async fillLatestQuoteReceipt(tamper = false) {
+    const input = document.getElementById('quote-verify-input');
+    if (!input) return;
+    let q = this.state.latestBestQuote;
+    if (!q) {
+      try {
+        const res = await this.api('/api/agents/shop-tea-001/invoke', {
+          method: 'POST',
+          body: JSON.stringify({ capability: 'price.quote', params: { item: '龙井 250g', quantity: 2 } })
+        });
+        if (res.ok && res.result) {
+          q = res.result;
+          this.state.latestBestQuote = q;
+        }
+      } catch (err) {
+        this.showToast(`获取样本报价失败: ${err.message}`, 'error');
+        return;
+      }
+    }
+    if (!q) return;
+    const copy = { ...q };
+    if (tamper) {
+      copy.unit_price = 1;
+      copy.total = copy.quantity || 1;
+      copy.landed_total = copy.total;
+    }
+    input.value = JSON.stringify(copy, null, 2);
+  },
+
+  async verifyPastedQuoteReceipt() {
+    const input = document.getElementById('quote-verify-input');
+    const out = document.getElementById('quote-verify-result');
+    if (!input || !out) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(input.value.trim());
+    } catch (e) {
+      out.style.display = 'inline-flex';
+      out.innerHTML = `<span class="badge badge-danger">JSON 解析失败</span><span>${this.escapeHtml(e.message)}</span>`;
+      return;
+    }
+    try {
+      const res = await this.api('/api/quotes/verify', {
+        method: 'POST',
+        body: JSON.stringify({ quote: parsed })
+      });
+      out.style.display = 'inline-flex';
+      const labels = {
+        verified_valid_receipt: '签名一致且在有效期内',
+        signature_mismatch_tampered: '签名不匹配：金额或字段已被篡改',
+        quote_expired: '签名有效但收据已过期',
+        missing_signature_or_quote_id: '缺少 quote_id 或 hmac-sha256 签名字段',
+      };
+      const cls = res.valid ? 'badge-success' : 'badge-danger';
+      const icon = res.valid ? ICON_SVG('check-circle') : ICON_SVG('alert-triangle');
+      out.innerHTML = `<span class="badge ${cls}">${icon}${res.valid ? '验真通过' : '核验未通过'}</span><span>${this.escapeHtml(labels[res.reason] || res.reason)}${res.quote_id ? ` (${this.escapeHtml(res.quote_id)})` : ''}</span>`;
+    } catch (err) {
+      out.style.display = 'inline-flex';
+      out.innerHTML = `<span class="badge badge-danger">请求失败</span><span>${this.escapeHtml(err.message)}</span>`;
+    }
+  },
+
+  // Merchant Embed Snippet
+  renderMerchantEmbedSnippet() {
+    const el = document.getElementById('merchant-embed-code');
+    if (!el) return;
+    const origin = window.location.origin.startsWith('http') ? window.location.origin : 'http://localhost:8000';
+    el.textContent =
+`<!-- 贴入商家网站 <head>，向开放智能体网络声明能力清单 -->
+<link rel="agent-network" type="application/json" href="${origin}/.well-known/agent-network.json">
+
+# 外部智能体自检命令：
+curl -s ${origin}/.well-known/agent-network.json | python3 -m json.tool`;
+  },
+
+  async copyEmbedSnippet() {
+    const el = document.getElementById('merchant-embed-code');
+    if (!el) return;
+    try {
+      await navigator.clipboard.writeText(el.textContent || '');
+      this.showToast('已复制接入片段到剪贴板', 'ok');
+    } catch {
+      this.showToast('请手动选中上方代码复制', 'warn');
+    }
   },
 
   async resetDemoData() {
