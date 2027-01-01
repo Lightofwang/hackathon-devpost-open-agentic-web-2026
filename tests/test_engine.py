@@ -641,6 +641,200 @@ class TestRuleEngine(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_cold_quorum_bait_quarantine_and_backup_failover(self):
+        """When outages leave a lone ¥12 bait quote (<3 peers), catalog/historical prior quarantines it and backup failover recovers."""
+        import json
+        import sqlite3
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.manifest import compute_manifest_signature
+
+        state = {"endpoints": {}, "ids": {}}
+
+        class ColdQuorumHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/.well-known/agent-network.json":
+                    entries = [
+                        {"id": state["ids"].get(k, k), "capabilities": ["price.quote"], "endpoint": ep}
+                        for k, ep in state["endpoints"].items()
+                    ]
+                    sig = compute_manifest_signature("cold-net", "0.1", entries)
+                    body = json.dumps(
+                        {"network": "cold-net", "version": "0.1", "signature": sig, "agents": entries}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path.startswith("/down"):
+                    body = json.dumps({"ok": False, "agent_id": "down", "error": "503 outage"}).encode("utf-8")
+                else:
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "agent_id": state["ids"].get("bait", "bait"),
+                            "capability": "price.quote",
+                            "latency_ms": 14,
+                            "result": {
+                                "item": "玫瑰花束",
+                                "unit_price": 12,
+                                "quantity": 1,
+                                "total": 12,
+                                "shipping_fee": 0,
+                                "landed_total": 12,
+                                "currency": "CNY",
+                                "in_stock": True,
+                                "catalog_matched": False,
+                                "merchant": "冷启动钓鱼店",
+                            },
+                        }
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ColdQuorumHandler)
+        port = server.server_address[1]
+        state["endpoints"] = {
+            "d1": f"http://127.0.0.1:{port}/down1",
+            "d2": f"http://127.0.0.1:{port}/down2",
+            "d3": f"http://127.0.0.1:{port}/down3",
+            "bait": f"http://127.0.0.1:{port}/bait",
+        }
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                reg = AgentRegistry(db_path=os.path.join(tmpdir, "cold.db"), circuit_cooldown_sec=30.0)
+                # Ensure 4 fast verified external nodes take the top 4 invoke slots, while shop-flower-002 sits in reserve
+                for key in ("d1", "d2", "d3", "bait"):
+                    ag = reg.create_agent(
+                        AgentCreate(
+                            name=f"测试-{key}",
+                            description="cold quorum test",
+                            capabilities=["price.quote"],
+                            price_range="¥50–¥500",
+                            endpoint=state["endpoints"][key],
+                        ),
+                        base_url=f"http://127.0.0.1:{port}",
+                    )
+                    state["ids"][key] = ag.id
+                    for _ in range(25):
+                        reg.record_invocation(ag.id, ok=True, latency_ms=20)
+                # Verify shop-flower-002 is still present as reserve catalog anchor (¥95)
+                with sqlite3.connect(reg.db_path) as conn:
+                    conn.execute("UPDATE agents SET trust_score = 95 WHERE id = 'shop-flower-002'")
+                    conn.commit()
+
+                run = run_orchestration(
+                    reg,
+                    "compare-price",
+                    {"item": "玫瑰花束", "quantity": 1},
+                    enable_quote_integrity=True,
+                    enable_cold_quorum_prior=True,
+                )
+                self.assertEqual(run.status, "completed")
+                self.assertEqual(run.result["reference_source"], "verified_catalog_prior")
+                self.assertEqual(len(run.result["prior_outliers"]), 1)
+                self.assertTrue(run.result["cold_quorum_saved"])
+                self.assertGreaterEqual(len(run.result["backup_failovers"]), 1)
+                self.assertNotEqual(run.result["best_quote"]["merchant_id"], state["ids"]["bait"])
+                self.assertGreater(run.result["best_quote"]["unit_price"], 50)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_forged_quote_receipt_rejected_inline_unsigned_allowed(self):
+        """A node presenting a forged HMAC receipt is rejected inline; a node omitting receipt fields passes."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.manifest import compute_manifest_signature
+
+        state = {"forged_ep": "", "unsigned_ep": "", "forged_id": "", "unsigned_id": ""}
+
+        class ReceiptHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/.well-known/agent-network.json":
+                    entries = [
+                        {"id": state["forged_id"] or "forged", "capabilities": ["price.quote"], "endpoint": state["forged_ep"]},
+                        {"id": state["unsigned_id"] or "unsigned", "capabilities": ["price.quote"], "endpoint": state["unsigned_ep"]},
+                    ]
+                    sig = compute_manifest_signature("rcpt-net", "0.1", entries)
+                    body = json.dumps({"network": "rcpt-net", "version": "0.1", "signature": sig, "agents": entries}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path.startswith("/forged"):
+                    res = {
+                        "item": "龙井 250g", "unit_price": 102, "quantity": 1, "total": 102,
+                        "shipping_fee": 0, "landed_total": 102, "currency": "CNY",
+                        "in_stock": True, "merchant": "伪造收据店",
+                        "quote_id": "ABQ-FAKE0001", "quote_sig_alg": "hmac-sha256-v1",
+                        "quote_issued_at": "2027-01-01T00:00:00+00:00",
+                        "quote_expires_at": "2027-12-31T00:00:00+00:00",
+                        "quote_signature": "hmac-sha256:" + ("a" * 64),
+                    }
+                else:
+                    res = {
+                        "item": "龙井 250g", "unit_price": 135, "quantity": 1, "total": 135,
+                        "shipping_fee": 0, "landed_total": 135, "currency": "CNY",
+                        "in_stock": True, "merchant": "普通无收据外站店",
+                    }
+                body = json.dumps({"ok": True, "agent_id": "x", "capability": "price.quote", "latency_ms": 12, "result": res}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ReceiptHandler)
+        port = server.server_address[1]
+        state["forged_ep"] = f"http://127.0.0.1:{port}/forged"
+        state["unsigned_ep"] = f"http://127.0.0.1:{port}/unsigned"
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            forged_ag = Agent(
+                id="ext-forged", name="伪造收据店", description="bad sig",
+                capabilities=["price.quote"], endpoint=state["forged_ep"],
+            )
+            unsigned_ag = Agent(
+                id="ext-unsigned", name="普通外站店", description="no sig",
+                capabilities=["price.quote"], endpoint=state["unsigned_ep"],
+            )
+            ok_f, _, _, err_f = execute_agent_capability(forged_ag, "price.quote", {"item": "龙井 250g", "quantity": 1})
+            self.assertFalse(ok_f)
+            self.assertIn("Receipt verification rejected", err_f)
+
+            ok_u, _, res_u, err_u = execute_agent_capability(unsigned_ag, "price.quote", {"item": "龙井 250g", "quantity": 1})
+            self.assertTrue(ok_u, err_u)
+            self.assertEqual(res_u["unit_price"], 135)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -620,6 +620,98 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertEqual(runs[0]["run_id"], run_data["run_id"])
         self.assertEqual(runs[0]["quote_receipt_id"], best["quote_id"])
 
+    def test_price_priors_and_digest_history_endpoints(self):
+        """GET /api/price-priors and GET /api/agents/{id}/digest-history expose audit & cold-quorum data."""
+        res_priors = self.client.get("/api/price-priors?limit=15")
+        self.assertEqual(res_priors.status_code, 200)
+        priors = res_priors.json()["priors"]
+        self.assertGreaterEqual(len(priors), 1)
+        self.assertIn("median_price", priors[0])
+        self.assertIn("safe_low", priors[0])
+        self.assertIn("source", priors[0])
+
+        # Mutate shop-flower-002 and check digest history diff endpoint
+        patch_res = self.client.patch(
+            "/api/agents/shop-flower-002",
+            json={
+                "hours": "08:00–21:00",
+                "catalog": [{"item": "玫瑰花束", "unit_price": 98, "stock": 20, "unit": "束"}],
+            },
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertGreaterEqual(patch_res.json()["digest_change_count"], 1)
+
+        dh = self.client.get("/api/agents/shop-flower-002/digest-history")
+        self.assertEqual(dh.status_code, 200)
+        dh_data = dh.json()
+        self.assertEqual(dh_data["agent_id"], "shop-flower-002")
+        self.assertGreaterEqual(len(dh_data["history"]), 2)
+        self.assertFalse(dh_data["history"][0]["is_baseline"])
+        self.assertTrue(dh_data["history"][0]["changed_fields"])
+        self.assertEqual(self.client.get("/api/agents/no-such-agent/digest-history").status_code, 404)
+
+    def test_cross_invoke_rejects_forged_quote_receipt(self):
+        """POST /api/cross-invoke blocks a remote price.quote presenting a forged HMAC signature."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class ForgedReceiptHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "agent_id": "ext-forged",
+                        "capability": "price.quote",
+                        "latency_ms": 10,
+                        "result": {
+                            "item": "龙井 250g",
+                            "unit_price": 105,
+                            "quantity": 1,
+                            "total": 105,
+                            "shipping_fee": 0,
+                            "landed_total": 105,
+                            "currency": "CNY",
+                            "quote_id": "ABQ-BAD00001",
+                            "quote_sig_alg": "hmac-sha256-v1",
+                            "quote_issued_at": "2027-01-01T00:00:00+00:00",
+                            "quote_expires_at": "2027-12-31T00:00:00+00:00",
+                            "quote_signature": "hmac-sha256:" + ("f" * 64),
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ForgedReceiptHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = self.client.post(
+                "/api/cross-invoke",
+                json={
+                    "endpoint": f"http://127.0.0.1:{port}/invoke",
+                    "agent_id": "ext-forged",
+                    "capability": "price.quote",
+                    "params": {"item": "龙井 250g", "quantity": 1},
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertFalse(data["ok"])
+            self.assertTrue(data.get("receipt_rejected"))
+            self.assertIn("Receipt verification rejected", data["error"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

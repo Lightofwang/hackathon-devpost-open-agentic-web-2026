@@ -10,13 +10,17 @@ import sqlite3
 import statistics
 import time
 from typing import Dict, List, Optional, Tuple
-from app.manifest import evaluate_source_verifiability
+from app.manifest import compute_catalog_digest, evaluate_source_verifiability
 from app.models import Agent, AgentCreate, AgentUpdate, CatalogItem, TrustBreakdown, Run, RunStep
 from app.seed import SEED_AGENTS
 
 DEFAULT_DB_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "agentbazaar.db"
 )
+
+
+def _normalize_item_key(item: str) -> str:
+    return re.sub(r"\s+", " ", (item or "").strip().lower())
 
 
 def calculate_trust_score(
@@ -218,6 +222,38 @@ class AgentRegistry:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS item_price_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_key TEXT NOT NULL,
+                    item_display TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    unit_price REAL NOT NULL,
+                    recorded_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_item_price_key ON item_price_history(item_key)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_digest_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    agent_id TEXT NOT NULL,
+                    catalog_digest TEXT NOT NULL,
+                    price_range TEXT NOT NULL,
+                    hours TEXT NOT NULL,
+                    catalog_json TEXT NOT NULL,
+                    change_source TEXT NOT NULL,
+                    changed_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_digest_agent ON catalog_digest_history(agent_id)"
+            )
             cursor = conn.execute("SELECT COUNT(*) as count FROM agents")
             row = cursor.fetchone()
             if row and row["count"] == 0:
@@ -226,6 +262,9 @@ class AgentRegistry:
                 log_row = conn.execute("SELECT COUNT(*) as count FROM invocation_logs").fetchone()
                 if log_row and log_row["count"] == 0:
                     self._seed_invocation_logs(conn)
+                dg_row = conn.execute("SELECT COUNT(*) as count FROM catalog_digest_history").fetchone()
+                if dg_row and dg_row["count"] == 0:
+                    self._backfill_digest_snapshots(conn)
 
     def _seed_invocation_logs(self, conn: sqlite3.Connection):
         """Seed baseline invocation history points for existing seed agents."""
@@ -249,6 +288,41 @@ class AgentRegistry:
                     """,
                     (s["id"], sim_ok, lat, sc, ts),
                 )
+        conn.commit()
+
+    def _record_digest_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        agent: Agent,
+        change_source: str,
+        changed_at: Optional[str] = None,
+    ) -> bool:
+        """Record a new catalog_digest snapshot only when it differs from the latest snapshot."""
+        digest = compute_catalog_digest(agent)
+        latest = conn.execute(
+            "SELECT catalog_digest FROM catalog_digest_history WHERE agent_id = ? ORDER BY id DESC LIMIT 1",
+            (agent.id,),
+        ).fetchone()
+        if latest and latest["catalog_digest"] == digest:
+            return False
+        ts = changed_at or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        cat_json = json.dumps([c.model_dump() for c in (agent.catalog or [])], ensure_ascii=False)
+        conn.execute(
+            """
+            INSERT INTO catalog_digest_history (
+                agent_id, catalog_digest, price_range, hours, catalog_json, change_source, changed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (agent.id, digest, agent.price_range, agent.hours, cat_json, change_source, ts),
+        )
+        return True
+
+    def _backfill_digest_snapshots(self, conn: sqlite3.Connection):
+        rows = conn.execute("SELECT * FROM agents").fetchall()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for r in rows:
+            ag = self._row_to_agent(r, conn=conn)
+            self._record_digest_snapshot(conn, ag, change_source="baseline", changed_at=now_iso)
         conn.commit()
 
     def _seed_initial_data(self, conn: sqlite3.Connection):
@@ -295,15 +369,35 @@ class AgentRegistry:
             )
         conn.commit()
         self._seed_invocation_logs(conn)
+        self._backfill_digest_snapshots(conn)
 
     def reset_to_seeds(self):
         with self._conn() as conn:
             conn.execute("DELETE FROM agents")
             conn.execute("DELETE FROM runs")
             conn.execute("DELETE FROM invocation_logs")
+            conn.execute("DELETE FROM item_price_history")
+            conn.execute("DELETE FROM catalog_digest_history")
             self._seed_initial_data(conn)
 
-    def _row_to_agent(self, row: sqlite3.Row) -> Agent:
+    def _get_digest_meta(
+        self, conn: sqlite3.Connection, agent_id: str
+    ) -> Tuple[Optional[str], int, Optional[str]]:
+        rows = conn.execute(
+            "SELECT catalog_digest, changed_at FROM catalog_digest_history WHERE agent_id = ? ORDER BY id DESC LIMIT 2",
+            (agent_id,),
+        ).fetchall()
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM catalog_digest_history WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()
+        total = int(cnt_row["cnt"]) if cnt_row else 0
+        change_count = max(0, total - 1)
+        prev_digest = rows[1]["catalog_digest"] if len(rows) >= 2 else None
+        last_changed = rows[0]["changed_at"] if change_count > 0 and rows else None
+        return prev_digest, change_count, last_changed
+
+    def _row_to_agent(self, row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None) -> Agent:
         raw_catalog = json.loads(row["catalog"]) if "catalog" in row.keys() and row["catalog"] else []
         catalog_items = [
             c if isinstance(c, CatalogItem) else CatalogItem(**c)
@@ -322,6 +416,11 @@ class AgentRegistry:
             else ("verified_local_manifest" if row["endpoint"].startswith("/") else "legacy_unknown")
         )
         verified_at = row["verified_at"] if "verified_at" in keys else None
+        prev_dg: Optional[str] = None
+        dg_changes = 0
+        last_dg_change: Optional[str] = None
+        if conn is not None:
+            prev_dg, dg_changes, last_dg_change = self._get_digest_meta(conn, row["id"])
         return Agent(
             id=row["id"],
             name=row["name"],
@@ -351,6 +450,9 @@ class AgentRegistry:
             cooldown_remaining_sec=cd_remaining,
             verify_reason=verify_reason,
             verified_at=verified_at,
+            previous_catalog_digest=prev_dg,
+            digest_change_count=dg_changes,
+            last_catalog_change_at=last_dg_change,
         )
 
     def list_agents(
@@ -369,8 +471,7 @@ class AgentRegistry:
         with self._conn() as conn:
             cursor = conn.execute(f"SELECT * FROM agents {order_sql}")
             rows = cursor.fetchall()
-
-        agents = [self._row_to_agent(r) for r in rows]
+            agents = [self._row_to_agent(r, conn=conn) for r in rows]
 
         if capability:
             cap = capability.strip().lower()
@@ -395,7 +496,7 @@ class AgentRegistry:
             cursor = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
             row = cursor.fetchone()
             if row:
-                return self._row_to_agent(row)
+                return self._row_to_agent(row, conn=conn)
         return None
 
     def create_agent(self, payload: AgentCreate, base_url: str = "") -> Agent:
@@ -462,6 +563,12 @@ class AgentRegistry:
                 ),
             )
             conn.commit()
+            created_row = conn.execute("SELECT * FROM agents WHERE id = ?", (new_id,)).fetchone()
+            if created_row:
+                self._record_digest_snapshot(
+                    conn, self._row_to_agent(created_row), change_source="create", changed_at=verified_at
+                )
+                conn.commit()
 
         return self.get_agent(new_id)
 
@@ -512,6 +619,12 @@ class AgentRegistry:
                 ),
             )
             conn.commit()
+            updated_row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            if updated_row:
+                self._record_digest_snapshot(
+                    conn, self._row_to_agent(updated_row), change_source="patch_update"
+                )
+                conn.commit()
         return self.get_agent(agent_id)
 
     def update_verification(
@@ -557,6 +670,12 @@ class AgentRegistry:
                 ),
             )
             conn.commit()
+            updated_row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            if updated_row:
+                self._record_digest_snapshot(
+                    conn, self._row_to_agent(updated_row), change_source="patch_update"
+                )
+                conn.commit()
         return self.get_agent(agent_id)
 
     def record_invocation(
@@ -744,10 +863,247 @@ class AgentRegistry:
                     "summary": res.get("summary") or res.get("error") or "",
                     "blocked_count": len(res.get("blocked_agents", [])),
                     "schema_rejection_count": len(res.get("schema_rejections", [])),
+                    "forged_receipt_count": len(res.get("forged_receipt_rejections", [])),
                     "outlier_count": len(res.get("peer_outliers", [])),
+                    "prior_outlier_count": len(res.get("prior_outliers", [])),
+                    "backup_failover_count": len(res.get("backup_failovers", [])),
+                    "reference_source": res.get("reference_source") or "none",
                     "recovered_count": len(res.get("recovered_agents", [])),
                     "quote_receipt_id": (res.get("best_quote") or {}).get("quote_id"),
                     "created_at": r["created_at"],
                 }
             )
         return items
+
+    def record_clean_item_price(self, agent_id: str, item: str, unit_price: float):
+        """Persist an anomaly-free, schema-valid observed unit price as a cross-run cold-quorum prior."""
+        item_key = _normalize_item_key(item)
+        if not item_key or unit_price <= 0:
+            return
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO item_price_history (item_key, item_display, agent_id, unit_price, recorded_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (item_key, item.strip(), agent_id, float(unit_price), now_iso),
+            )
+            # Cap stored history per item key to the latest 60 observations
+            conn.execute(
+                """
+                DELETE FROM item_price_history
+                WHERE item_key = ? AND id NOT IN (
+                    SELECT id FROM item_price_history WHERE item_key = ? ORDER BY id DESC LIMIT 60
+                )
+                """,
+                (item_key, item_key),
+            )
+            conn.commit()
+
+    def get_item_price_prior(self, item: str, min_samples: int = 2) -> Optional[Dict]:
+        """Compute historical median price prior from prior clean runs."""
+        item_key = _normalize_item_key(item)
+        if not item_key:
+            return None
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT item_display, unit_price, agent_id, recorded_at
+                FROM item_price_history
+                WHERE item_key = ?
+                ORDER BY id DESC
+                LIMIT 60
+                """,
+                (item_key,),
+            ).fetchall()
+        if len(rows) < min_samples:
+            return None
+        prices = [float(r["unit_price"]) for r in rows if float(r["unit_price"]) > 0]
+        if len(prices) < min_samples:
+            return None
+        med = float(statistics.median(prices))
+        return {
+            "item_key": item_key,
+            "item_display": rows[0]["item_display"],
+            "source": "historical_item_prior",
+            "median_price": round(med, 1),
+            "sample_count": len(prices),
+            "min_price": round(min(prices), 1),
+            "max_price": round(max(prices), 1),
+            "safe_low": round(med * 0.35, 1),
+            "safe_high": round(med * 3.0, 1),
+            "contributors": sorted({r["agent_id"] for r in rows}),
+            "last_recorded_at": rows[0]["recorded_at"],
+        }
+
+    def get_catalog_price_prior(
+        self, item: str, exclude_agent_ids: Optional[set] = None
+    ) -> Optional[Dict]:
+        """Build a cold-start reference price prior from verified peer storefronts' published catalogs."""
+        target_key = _normalize_item_key(item)
+        if not target_key:
+            return None
+        excluded = exclude_agent_ids or set()
+        prices: List[float] = []
+        contributors: List[str] = []
+        display = item.strip()
+        for ag in self.list_agents():
+            if ag.id in excluded or ag.trust_breakdown.verifiable < 15:
+                continue
+            for entry in ag.catalog or []:
+                ek = _normalize_item_key(entry.item)
+                if ek and (ek == target_key or ek in target_key or target_key in ek):
+                    prices.append(float(entry.unit_price))
+                    contributors.append(ag.id)
+                    display = entry.item
+                    break
+        if not prices:
+            return None
+        med = float(statistics.median(prices))
+        return {
+            "item_key": target_key,
+            "item_display": display,
+            "source": "verified_catalog_prior",
+            "median_price": round(med, 1),
+            "sample_count": len(prices),
+            "min_price": round(min(prices), 1),
+            "max_price": round(max(prices), 1),
+            "safe_low": round(med * 0.35, 1),
+            "safe_high": round(med * 3.0, 1),
+            "contributors": sorted(set(contributors)),
+            "last_recorded_at": None,
+        }
+
+    def list_price_priors(self, limit: int = 20) -> List[Dict]:
+        """Summarize active price reference bands (historical clean quotes merged with verified peer catalogs)."""
+        priors_by_key: Dict[str, Dict] = {}
+        with self._conn() as conn:
+            hist_rows = conn.execute(
+                """
+                SELECT item_key, item_display, unit_price, agent_id, recorded_at
+                FROM item_price_history
+                ORDER BY id DESC
+                """
+            ).fetchall()
+
+        hist_grouped: Dict[str, List[sqlite3.Row]] = {}
+        for r in hist_rows:
+            hist_grouped.setdefault(r["item_key"], []).append(r)
+
+        for key, rows in hist_grouped.items():
+            prices = [float(r["unit_price"]) for r in rows if float(r["unit_price"]) > 0]
+            if not prices:
+                continue
+            med = float(statistics.median(prices))
+            priors_by_key[key] = {
+                "item_key": key,
+                "item_display": rows[0]["item_display"],
+                "source": "historical_item_prior" if len(prices) >= 2 else "historical_single",
+                "median_price": round(med, 1),
+                "sample_count": len(prices),
+                "min_price": round(min(prices), 1),
+                "max_price": round(max(prices), 1),
+                "safe_low": round(med * 0.35, 1),
+                "safe_high": round(med * 3.0, 1),
+                "contributors_count": len({r["agent_id"] for r in rows}),
+                "last_recorded_at": rows[0]["recorded_at"],
+            }
+
+        # Supplement with verified catalog priors for items lacking >= 2 historical runs
+        cat_grouped: Dict[str, Tuple[str, List[float], set]] = {}
+        for ag in self.list_agents():
+            if ag.trust_breakdown.verifiable < 15:
+                continue
+            for entry in ag.catalog or []:
+                ek = _normalize_item_key(entry.item)
+                if not ek:
+                    continue
+                if ek not in cat_grouped:
+                    cat_grouped[ek] = (entry.item, [], set())
+                cat_grouped[ek][1].append(float(entry.unit_price))
+                cat_grouped[ek][2].add(ag.id)
+
+        for key, (disp, prices, sellers) in cat_grouped.items():
+            existing = priors_by_key.get(key)
+            if existing and existing["sample_count"] >= 2:
+                existing["catalog_peer_count"] = len(sellers)
+                continue
+            med = float(statistics.median(prices))
+            priors_by_key[key] = {
+                "item_key": key,
+                "item_display": disp,
+                "source": "verified_catalog_prior",
+                "median_price": round(med, 1),
+                "sample_count": len(prices),
+                "min_price": round(min(prices), 1),
+                "max_price": round(max(prices), 1),
+                "safe_low": round(med * 0.35, 1),
+                "safe_high": round(med * 3.0, 1),
+                "contributors_count": len(sellers),
+                "catalog_peer_count": len(sellers),
+                "last_recorded_at": existing["last_recorded_at"] if existing else None,
+            }
+
+        ordered = sorted(
+            priors_by_key.values(),
+            key=lambda p: (
+                0 if p["source"] == "historical_item_prior" else 1,
+                -p["sample_count"],
+                p["item_display"],
+            ),
+        )
+        return ordered[: max(1, min(50, int(limit)))]
+
+    def get_digest_history(self, agent_id: str, limit: int = 20) -> List[Dict]:
+        """Return newest-first catalog digest snapshots with field-level diff summaries."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT catalog_digest, price_range, hours, catalog_json, change_source, changed_at
+                FROM catalog_digest_history
+                WHERE agent_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (agent_id, max(1, min(50, int(limit)))),
+            ).fetchall()
+
+        out: List[Dict] = []
+        for idx, r in enumerate(rows):
+            cat = json.loads(r["catalog_json"]) if r["catalog_json"] else []
+            changed_fields: List[str] = []
+            if idx + 1 < len(rows):
+                prev = rows[idx + 1]
+                if prev["price_range"] != r["price_range"]:
+                    changed_fields.append(f"price_range: {prev['price_range']} -> {r['price_range']}")
+                if prev["hours"] != r["hours"]:
+                    changed_fields.append(f"hours: {prev['hours']} -> {r['hours']}")
+                if prev["catalog_json"] != r["catalog_json"]:
+                    prev_cat = json.loads(prev["catalog_json"]) if prev["catalog_json"] else []
+                    prev_map = {c.get("item"): c.get("unit_price") for c in prev_cat}
+                    cur_map = {c.get("item"): c.get("unit_price") for c in cat}
+                    if len(prev_cat) != len(cat) or set(prev_map.keys()) != set(cur_map.keys()):
+                        changed_fields.append(f"catalog: {len(prev_cat)} -> {len(cat)} items")
+                    else:
+                        diffs = [
+                            f"{k} ¥{prev_map[k]}->¥{cur_map[k]}"
+                            for k in cur_map
+                            if prev_map.get(k) != cur_map.get(k)
+                        ]
+                        changed_fields.append(
+                            f"catalog: {', '.join(diffs[:3])}" if diffs else "catalog: stock/unit updated"
+                        )
+            out.append(
+                {
+                    "catalog_digest": r["catalog_digest"],
+                    "price_range": r["price_range"],
+                    "hours": r["hours"],
+                    "catalog_count": len(cat),
+                    "change_source": r["change_source"],
+                    "changed_at": r["changed_at"],
+                    "is_baseline": idx == len(rows) - 1,
+                    "changed_fields": changed_fields,
+                }
+            )
+        return out

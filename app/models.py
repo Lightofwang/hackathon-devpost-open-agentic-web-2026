@@ -42,6 +42,9 @@ class Agent(BaseModel):
     cooldown_remaining_sec: float = 0.0
     verify_reason: str = "verified_local_manifest"
     verified_at: Optional[str] = None
+    previous_catalog_digest: Optional[str] = None
+    digest_change_count: int = 0
+    last_catalog_change_at: Optional[str] = None
 
 
 class AgentCreate(BaseModel):

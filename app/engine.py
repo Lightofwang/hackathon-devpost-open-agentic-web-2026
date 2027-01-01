@@ -8,7 +8,7 @@ import re
 import statistics
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from app.manifest import invoke_remote_endpoint, sign_quote_receipt
+from app.manifest import invoke_remote_endpoint, sign_quote_receipt, verify_quote_receipt
 from app.models import Agent, CatalogItem, Run, RunStep
 
 
@@ -28,28 +28,57 @@ def parse_price_range(price_range: Optional[str]) -> Optional[Tuple[int, int]]:
     return None
 
 
-def detect_quote_outliers(
+def evaluate_quote_consensus(
     quotes: List[Dict[str, Any]],
     peer_low_ratio: float = 0.35,
     peer_high_ratio: float = 3.0,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Quarantine uncataloged bait-and-switch lowball or extreme markup quotes via peer median consensus.
+    fallback_prior: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """3-tier quote consensus guard against positive bait-and-switch & markup outliers.
 
-    Returns (clean_quotes, flagged_outliers). Quotes matched against the merchant's own
-    published catalog are exempted so legitimate low-cost services (e.g. ¥42 stationery)
-    are not falsely flagged. Requires >= 3 quotes to establish a reliable median.
+    Tier 1: Live peer median (>= 3 live quotes in current batch).
+    Tier 2/3: External fallback prior (cross-run historical clean median or verified peer catalogs).
+    When an external prior triggers on a cold quorum (< 3 live quotes), outlier flags are PRESERVED
+    even if all surviving quotes are quarantined, allowing bounded backup failover to fetch a clean quote.
     """
     valid_prices = [
         float(q["unit_price"])
         for q in quotes
         if _is_finite_number(q.get("unit_price")) and float(q["unit_price"]) > 0
     ]
-    if len(valid_prices) < 3:
-        return list(quotes), []
 
-    median_price = float(statistics.median(valid_prices))
+    median_price = 0.0
+    ref_source = "none"
+    ref_samples = 0
+    using_external_prior = False
+
+    if len(valid_prices) >= 3:
+        median_price = float(statistics.median(valid_prices))
+        ref_source = "live_peer_median"
+        ref_samples = len(valid_prices)
+    elif fallback_prior and _is_finite_number(fallback_prior.get("median_price")):
+        cand_med = float(fallback_prior["median_price"])
+        if cand_med > 0:
+            median_price = cand_med
+            ref_source = str(fallback_prior.get("source") or "historical_item_prior")
+            ref_samples = int(fallback_prior.get("sample_count") or 1)
+            using_external_prior = True
+
+    ref_meta = {
+        "source": ref_source,
+        "median_price": round(median_price, 1) if median_price > 0 else 0.0,
+        "sample_count": ref_samples,
+        "using_external_prior": using_external_prior,
+    }
+
     if median_price <= 0:
-        return list(quotes), []
+        return list(quotes), [], ref_meta
+
+    source_lbl = {
+        "live_peer_median": "同行中位价",
+        "historical_item_prior": "历史基准价",
+        "verified_catalog_prior": "已验真目录基准价",
+    }.get(ref_source, "参考基准价")
 
     clean: List[Dict[str, Any]] = []
     flagged: List[Dict[str, Any]] = []
@@ -60,24 +89,41 @@ def detect_quote_outliers(
             continue
         if up < median_price * peer_low_ratio:
             q["anomaly_flag"] = "suspicious_lowball"
+            q["anomaly_source"] = ref_source
             q["anomaly_reason"] = (
-                f"单价 ¥{int(up) if up.is_integer() else up} 低于同行中位价 ¥{median_price:.0f} "
+                f"单价 ¥{int(up) if up.is_integer() else up} 低于{source_lbl} ¥{median_price:.0f} "
                 f"({int(peer_low_ratio * 100)}% 阈值)，疑似低价钓鱼报价"
             )
             flagged.append(q)
         elif up > median_price * peer_high_ratio:
             q["anomaly_flag"] = "extreme_markup"
+            q["anomaly_source"] = ref_source
             q["anomaly_reason"] = (
-                f"单价 ¥{int(up) if up.is_integer() else up} 高于同行中位价 ¥{median_price:.0f} "
+                f"单价 ¥{int(up) if up.is_integer() else up} 高于{source_lbl} ¥{median_price:.0f} "
                 f"({peer_high_ratio:.1f}× 阈值)，疑似异常高价报价"
             )
             flagged.append(q)
         else:
             clean.append(q)
 
-    # Safety fallback: never leave zero selectable quotes if every node diverged
-    if not clean:
-        return list(quotes), []
+    # For self-referential live peer median only, avoid returning zero quotes if everyone diverged
+    if not clean and not using_external_prior:
+        return list(quotes), [], ref_meta
+    return clean, flagged, ref_meta
+
+
+def detect_quote_outliers(
+    quotes: List[Dict[str, Any]],
+    peer_low_ratio: float = 0.35,
+    peer_high_ratio: float = 3.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Quarantine uncataloged bait-and-switch lowball or extreme markup quotes via peer median consensus.
+
+    Backwards-compatible wrapper around evaluate_quote_consensus (Tier 1 live peer median).
+    """
+    clean, flagged, _ = evaluate_quote_consensus(
+        quotes, peer_low_ratio=peer_low_ratio, peer_high_ratio=peer_high_ratio
+    )
     return clean, flagged
 
 
@@ -345,6 +391,7 @@ def execute_agent_capability(
     capability: str,
     params: Dict[str, Any],
     enable_drift_guard: bool = True,
+    enable_receipt_guard: bool = True,
 ) -> Tuple[bool, int, Optional[Dict[str, Any]], Optional[str]]:
     """Execute a single capability on an agent using local rule engine or remote HTTP endpoint.
 
@@ -390,6 +437,25 @@ def execute_agent_capability(
                     None,
                     f"Schema validation rejected: {schema_err}",
                 )
+            # Inline forged/expired receipt check when a node presents an HMAC quote signature
+            if (
+                enable_receipt_guard
+                and capability == "price.quote"
+                and isinstance(res_payload, dict)
+                and (
+                    res_payload.get("quote_signature")
+                    or res_payload.get("quote_sig_alg") == "hmac-sha256-v1"
+                )
+            ):
+                vr = verify_quote_receipt(res_payload)
+                if not vr.get("valid"):
+                    return (
+                        False,
+                        lat,
+                        None,
+                        f"Receipt verification rejected: {vr.get('reason')}",
+                    )
+                res_payload["receipt_verified"] = True
         return (ok, lat, res_payload, err_msg)
 
     try:
@@ -437,6 +503,7 @@ def execute_agent_capability(
                 "notes": f"{agent.name} 专供保障，营业时间 {agent.hours}",
             }
             result = sign_quote_receipt(result)
+            result["receipt_verified"] = True
 
         elif capability == "stock.check":
             item = str(params.get("item", "特选商品")).strip()
@@ -533,6 +600,8 @@ def run_orchestration(
     scenario: str,
     input_data: Dict[str, Any],
     enable_quote_integrity: bool = True,
+    enable_cold_quorum_prior: bool = True,
+    enable_receipt_guard: bool = True,
 ) -> Run:
     """Run a multi-agent orchestration workflow and record all steps and results."""
     run_id = f"run-{scenario[:8]}-{int(time.time() * 1000) % 1000000:06d}"
@@ -642,9 +711,19 @@ def run_orchestration(
         parallel_results = []
         recovered_agents: List[str] = []
         schema_rejections: List[Dict[str, str]] = []
+        forged_receipt_rejections: List[Dict[str, str]] = []
         price_drift_rejections: List[Dict[str, str]] = []
         peer_outliers: List[Dict[str, Any]] = []
+        prior_outliers: List[Dict[str, Any]] = []
+        backup_failovers: List[str] = []
         quote_receipts_issued = 0
+        cold_quorum_saved = False
+        ref_meta: Dict[str, Any] = {
+            "source": "none",
+            "median_price": 0.0,
+            "sample_count": 0,
+            "using_external_prior": False,
+        }
         if invoke_targets:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(invoke_targets)) as pool:
                 future_map = {
@@ -654,6 +733,7 @@ def run_orchestration(
                         "price.quote",
                         {"item": item, "quantity": quantity},
                         enable_quote_integrity,
+                        enable_receipt_guard,
                     ): ag
                     for ag in invoke_targets
                 }
@@ -662,7 +742,7 @@ def run_orchestration(
                     ok, lat, res, err = fut.result()
                     parallel_results.append((ag, ok, lat, res, err))
 
-        # Run peer-consensus outlier guard across positive quotes before committing trust stats
+        # 3-Tier quote consensus guard: Tier 1 live peer median -> Tier 2 historical clean median -> Tier 3 verified peer catalog prior
         outlier_by_id: Dict[str, Dict[str, Any]] = {}
         if enable_quote_integrity:
             raw_ok_quotes = [
@@ -670,22 +750,101 @@ def run_orchestration(
                 for ag, ok, _, res, _ in parallel_results
                 if ok and isinstance(res, dict) and _is_finite_number(res.get("unit_price"))
             ]
-            _, flagged_list = detect_quote_outliers(raw_ok_quotes)
+            fallback_prior = None
+            if enable_cold_quorum_prior and len(raw_ok_quotes) < 3:
+                suspect_ids = {q["_agent_id"] for q in raw_ok_quotes}
+                fallback_prior = registry.get_item_price_prior(item, min_samples=2)
+                if fallback_prior is None:
+                    fallback_prior = registry.get_catalog_price_prior(item, exclude_agent_ids=suspect_ids)
+                if fallback_prior is None:
+                    fallback_prior = registry.get_catalog_price_prior(item)
+
+            clean_consensus, flagged_list, ref_meta = evaluate_quote_consensus(
+                raw_ok_quotes, fallback_prior=fallback_prior
+            )
             for fq in flagged_list:
                 fid = fq.pop("_agent_id", fq.get("merchant_id", ""))
                 outlier_by_id[fid] = fq
-                peer_outliers.append(
-                    {
-                        "agent_id": fid,
-                        "merchant": fq.get("merchant", fid),
-                        "unit_price": fq.get("unit_price"),
-                        "anomaly_flag": fq.get("anomaly_flag"),
-                        "anomaly_reason": fq.get("anomaly_reason"),
-                    }
-                )
+                entry = {
+                    "agent_id": fid,
+                    "merchant": fq.get("merchant", fid),
+                    "unit_price": fq.get("unit_price"),
+                    "anomaly_flag": fq.get("anomaly_flag"),
+                    "anomaly_reason": fq.get("anomaly_reason"),
+                    "reference_source": ref_meta.get("source"),
+                }
+                peer_outliers.append(entry)
+                if ref_meta.get("using_external_prior"):
+                    prior_outliers.append(entry)
+        else:
+            clean_consensus = [
+                {**res, "_agent_id": ag.id}
+                for ag, ok, _, res, _ in parallel_results
+                if ok and isinstance(res, dict) and _is_finite_number(res.get("unit_price"))
+            ]
 
+        # Bounded backup failover: if cold-quorum quarantine / outages left zero clean quotes, query verified backup peers
+        if enable_cold_quorum_prior and enable_quote_integrity and not clean_consensus:
+            invoked_ids = {ag.id for ag in invoke_targets}
+            backup_pool = [
+                a
+                for a in ordered_candidates
+                if a.id not in invoked_ids
+                and getattr(a, "circuit_state", "closed") == "closed"
+                and a.trust_breakdown.verifiable >= 15
+                and a.trust_score >= 50
+            ][:2]
+            if backup_pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(backup_pool)) as bpool:
+                    bfuts = {
+                        bpool.submit(
+                            execute_agent_capability,
+                            ag,
+                            "price.quote",
+                            {"item": item, "quantity": quantity},
+                            enable_quote_integrity,
+                            enable_receipt_guard,
+                        ): ag
+                        for ag in backup_pool
+                    }
+                    for fut in concurrent.futures.as_completed(bfuts):
+                        ag = bfuts[fut]
+                        ok, lat, res, err = fut.result()
+                        backup_failovers.append(ag.id)
+                        parallel_results.append((ag, ok, lat, res, err))
+                        if ok and isinstance(res, dict) and _is_finite_number(res.get("unit_price")):
+                            if ref_meta.get("using_external_prior") and ref_meta.get("median_price", 0) > 0:
+                                b_clean, b_flag, _ = evaluate_quote_consensus(
+                                    [{**res, "_agent_id": ag.id}],
+                                    fallback_prior={
+                                        "source": ref_meta["source"],
+                                        "median_price": ref_meta["median_price"],
+                                        "sample_count": ref_meta["sample_count"],
+                                    },
+                                )
+                                if b_flag:
+                                    fq = b_flag[0]
+                                    outlier_by_id[ag.id] = fq
+                                    peer_outliers.append(
+                                        {
+                                            "agent_id": ag.id,
+                                            "merchant": fq.get("merchant", ag.id),
+                                            "unit_price": fq.get("unit_price"),
+                                            "anomaly_flag": fq.get("anomaly_flag"),
+                                            "anomaly_reason": fq.get("anomaly_reason"),
+                                            "reference_source": ref_meta.get("source"),
+                                        }
+                                    )
+                                    prior_outliers.append(peer_outliers[-1])
+                                    continue
+                            clean_consensus.append({**res, "_agent_id": ag.id})
+                            if prior_outliers:
+                                cold_quorum_saved = True
+
+        backup_set = set(backup_failovers)
         for ag, ok, lat, res, err in parallel_results:
             was_probe = ag.id in half_open_probes
+            is_backup = ag.id in backup_set
             flagged_outlier = outlier_by_id.get(ag.id)
             effective_ok = ok and (flagged_outlier is None)
             registry.record_invocation(ag.id, effective_ok, lat, was_probe=was_probe)
@@ -694,10 +853,15 @@ def run_orchestration(
             is_schema_rej = bool(
                 not ok and isinstance(err, str) and err.startswith("Schema validation rejected:")
             )
+            is_receipt_rej = bool(
+                not ok and isinstance(err, str) and err.startswith("Receipt verification rejected:")
+            )
             if is_schema_rej:
                 schema_rejections.append({"agent_id": ag.id, "reason": err})
                 if "bait-and-switch" in err or "extreme markup" in err:
                     price_drift_rejections.append({"agent_id": ag.id, "reason": err})
+            if is_receipt_rej:
+                forged_receipt_rejections.append({"agent_id": ag.id, "reason": err})
             if ok and isinstance(res, dict):
                 if "source_site" not in res:
                     res["source_site"] = "local-agentbazaar"
@@ -709,14 +873,25 @@ def run_orchestration(
                     quote_receipts_issued += 1
                 if was_probe and effective_ok:
                     res["recovered_from_half_open"] = True
+                if is_backup and effective_ok:
+                    res["backup_failover"] = True
                 if flagged_outlier is not None:
                     res["anomaly_flag"] = flagged_outlier["anomaly_flag"]
                     res["anomaly_reason"] = flagged_outlier["anomaly_reason"]
+                # Record clean, anomaly-free, verified prices into cross-run item prior history
+                if (
+                    enable_cold_quorum_prior
+                    and effective_ok
+                    and ag.trust_breakdown.verifiable >= 15
+                    and _is_finite_number(res.get("unit_price"))
+                    and float(res["unit_price"]) > 0
+                ):
+                    registry.record_clean_item_price(ag.id, item, float(res["unit_price"]))
             steps.append(
                 RunStep(
                     step=step_num,
                     agent_id=ag.id,
-                    action="invoke_quote",
+                    action="backup_failover_quote" if is_backup else "invoke_quote",
                     status="success" if effective_ok else "failed",
                     detail=(
                         res
@@ -726,6 +901,7 @@ def run_orchestration(
                                 "error": flagged_outlier["anomaly_reason"],
                                 "anomaly_flag": flagged_outlier["anomaly_flag"],
                                 "unit_price": flagged_outlier.get("unit_price"),
+                                "reference_source": ref_meta.get("source"),
                                 "was_probe": was_probe,
                                 "peer_outlier_quarantined": True,
                             }
@@ -734,6 +910,7 @@ def run_orchestration(
                                 "error": err,
                                 "was_probe": was_probe,
                                 "schema_rejected": is_schema_rej,
+                                "receipt_rejected": is_receipt_rej,
                             }
                         )
                     ),
@@ -769,6 +946,8 @@ def run_orchestration(
         shipping_saved_cny = max(0, max_shipping - best_shipping) if best and len(ranked_pool) >= 2 else 0
         ship_text = "包邮" if best_shipping == 0 else f"含运费 ¥{best_shipping}"
         outlier_msg = f"，隔离异常报价 {len(peer_outliers)} 家" if peer_outliers else ""
+        failover_msg = f"，冷启动替补 {len(backup_failovers)} 家" if backup_failovers else ""
+        receipt_msg = f"，拦截伪造收据 {len(forged_receipt_rejections)} 次" if forged_receipt_rejections else ""
         steps.append(
             RunStep(
                 step=step_num,
@@ -777,7 +956,7 @@ def run_orchestration(
                 status="success" if best else "failed",
                 detail={
                     "message": (
-                        f"完成到手价汇总：已对比 {len(quotes)} 家报价（剔除缺货 {out_of_stock_filtered} 家{outlier_msg}），最低实付 ¥{best_landed}（{ship_text}）来自 '{best['merchant']}'，较最高省 ¥{savings_cny}"
+                        f"完成到手价汇总：已对比 {len(quotes)} 家报价（剔除缺货 {out_of_stock_filtered} 家{outlier_msg}{receipt_msg}{failover_msg}），最低实付 ¥{best_landed}（{ship_text}）来自 '{best['merchant']}'，较最高省 ¥{savings_cny}"
                         if best
                         else "未获取到有效报价"
                     ),
@@ -791,8 +970,15 @@ def run_orchestration(
                     "half_open_probes": half_open_probes,
                     "recovered_agents": recovered_agents,
                     "schema_rejections": schema_rejections,
+                    "forged_receipt_rejections": forged_receipt_rejections,
                     "price_drift_rejections": price_drift_rejections,
                     "peer_outliers": peer_outliers,
+                    "prior_outliers": prior_outliers,
+                    "backup_failovers": backup_failovers,
+                    "cold_quorum_saved": cold_quorum_saved,
+                    "reference_source": ref_meta.get("source", "none"),
+                    "reference_median_price": ref_meta.get("median_price", 0.0),
+                    "reference_sample_count": ref_meta.get("sample_count", 0),
                     "quote_receipts_issued": quote_receipts_issued,
                     "blocked_agents": blocked_agents,
                 },
@@ -814,8 +1000,15 @@ def run_orchestration(
             "half_open_probes": half_open_probes,
             "recovered_agents": recovered_agents,
             "schema_rejections": schema_rejections,
+            "forged_receipt_rejections": forged_receipt_rejections,
             "price_drift_rejections": price_drift_rejections,
             "peer_outliers": peer_outliers,
+            "prior_outliers": prior_outliers,
+            "backup_failovers": backup_failovers,
+            "cold_quorum_saved": cold_quorum_saved,
+            "reference_source": ref_meta.get("source", "none"),
+            "reference_median_price": ref_meta.get("median_price", 0.0),
+            "reference_sample_count": ref_meta.get("sample_count", 0),
             "quote_receipts_issued": quote_receipts_issued,
             "blocked_agents": blocked_agents,
             "summary": f"比价完成！最低到手价为 ¥{best_landed}（商品 ¥{best['total']} + 运费 ¥{best_shipping}，来自 {best['merchant']}）"

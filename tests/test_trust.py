@@ -398,6 +398,53 @@ class TestTrustScore(unittest.TestCase):
         self.assertTrue(exp_res["expired"])
         self.assertEqual(exp_res["reason"], "quote_expired")
 
+    def test_catalog_digest_history_and_item_price_priors(self):
+        """Digest history records field-level diffs only on real mutations; price priors ignore non-positive prices."""
+        from app.models import AgentUpdate, CatalogItem
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg = AgentRegistry(db_path=os.path.join(tmpdir, "audit.db"))
+            base_hist = reg.get_digest_history("shop-tea-001")
+            self.assertEqual(len(base_hist), 1)
+            self.assertTrue(base_hist[0]["is_baseline"])
+
+            # No-op patch should not duplicate digest snapshot
+            reg.update_agent("shop-tea-001", AgentUpdate(hours="09:00–21:00"))
+            self.assertEqual(len(reg.get_digest_history("shop-tea-001")), 1)
+
+            # Real price + hours edit creates a new snapshot with diff metadata
+            updated = reg.update_agent(
+                "shop-tea-001",
+                AgentUpdate(
+                    hours="08:00–22:00",
+                    catalog=[CatalogItem(item="龙井 250g", unit_price=136, stock=25, unit="罐")],
+                ),
+            )
+            self.assertEqual(updated.digest_change_count, 1)
+            self.assertIsNotNone(updated.previous_catalog_digest)
+            hist = reg.get_digest_history("shop-tea-001")
+            self.assertEqual(len(hist), 2)
+            self.assertFalse(hist[0]["is_baseline"])
+            self.assertTrue(any("hours:" in f for f in hist[0]["changed_fields"]))
+            self.assertTrue(any("catalog:" in f for f in hist[0]["changed_fields"]))
+
+            # Historical price prior requires >= 2 clean positive samples
+            reg.record_clean_item_price("shop-tea-001", "手冲特选豆", -10)
+            reg.record_clean_item_price("shop-tea-001", "手冲特选豆", 80)
+            self.assertIsNone(reg.get_item_price_prior("手冲特选豆", min_samples=2))
+            reg.record_clean_item_price("shop-cafe-005", "手冲特选豆", 90)
+            prior = reg.get_item_price_prior("手冲特选豆", min_samples=2)
+            self.assertIsNotNone(prior)
+            self.assertEqual(prior["source"], "historical_item_prior")
+            self.assertAlmostEqual(prior["median_price"], 85.0, places=1)
+            self.assertEqual(prior["sample_count"], 2)
+
+            # Catalog fallback prior excludes suspect merchant so bait cannot anchor itself
+            cat_prior = reg.get_catalog_price_prior("玫瑰花束", exclude_agent_ids={"ext-bait"})
+            self.assertIsNotNone(cat_prior)
+            self.assertEqual(cat_prior["source"], "verified_catalog_prior")
+            self.assertAlmostEqual(cat_prior["median_price"], 95.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

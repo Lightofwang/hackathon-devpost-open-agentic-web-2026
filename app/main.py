@@ -150,6 +150,9 @@ def _serialize_agent(agent: Agent, history: Optional[list] = None) -> Dict[str, 
         "verify_reason": agent.verify_reason,
         "verified_at": agent.verified_at,
         "catalog_digest": compute_catalog_digest(agent),
+        "previous_catalog_digest": agent.previous_catalog_digest,
+        "digest_change_count": agent.digest_change_count,
+        "last_catalog_change_at": agent.last_catalog_change_at,
     }
     if history is not None:
         data["history"] = history
@@ -182,6 +185,26 @@ def get_agent_detail(agent_id: str):
         raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
     history = registry.get_agent_history(agent_id, limit=20)
     return _serialize_agent(agent, history=history)
+
+
+@app.get("/api/agents/{agent_id}/digest-history")
+def get_agent_digest_history(agent_id: str, limit: int = Query(20, ge=1, le=50)):
+    """Return catalog_digest change history with field-level diffs for auditing silent storefront edits."""
+    agent = registry.get_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
+    return {
+        "agent_id": agent_id,
+        "current_digest": compute_catalog_digest(agent),
+        "change_count": agent.digest_change_count,
+        "history": registry.get_digest_history(agent_id, limit=limit),
+    }
+
+
+@app.get("/api/price-priors")
+def list_price_priors(limit: int = Query(20, ge=1, le=50)):
+    """Return active 3-tier cold-quorum reference price bands (historical clean quotes + verified peer catalogs)."""
+    return {"priors": registry.list_price_priors(limit=limit)}
 
 
 @app.patch("/api/agents/{agent_id}")
@@ -414,6 +437,22 @@ def cross_invoke_agent(payload: CrossInvokeRequest):
             remote_res["result"] = None
             remote_res["error"] = f"Schema validation rejected: {schema_err}"
             remote_res["schema_rejected"] = True
+        elif (
+            payload.capability == "price.quote"
+            and isinstance(remote_res.get("result"), dict)
+            and (
+                remote_res["result"].get("quote_signature")
+                or remote_res["result"].get("quote_sig_alg") == "hmac-sha256-v1"
+            )
+        ):
+            vr = verify_quote_receipt(remote_res["result"])
+            if not vr.get("valid"):
+                remote_res["ok"] = False
+                remote_res["result"] = None
+                remote_res["error"] = f"Receipt verification rejected: {vr.get('reason')}"
+                remote_res["receipt_rejected"] = True
+            else:
+                remote_res["result"]["receipt_verified"] = True
     return remote_res
 
 
