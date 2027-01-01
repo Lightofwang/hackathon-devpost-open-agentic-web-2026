@@ -376,7 +376,7 @@
             <div class="nl-intent-box">
               <label for="play-nl-input">自然语言指令（可选）</label>
               <input type="text" id="play-nl-input" class="form-input" placeholder="例：比价 2 份龙井 250g，找最低到手价">
-              <small class="form-helper">配置 BYO LLM 后由大模型解析意图并生成回复，否则使用本地规则引擎</small>
+              <small class="form-helper">配置 BYO LLM 后由大模型解析意图，否则走本地规则引擎</small>
             </div>
 
             <div id="scenario-form-container">
@@ -431,29 +431,6 @@
               <span id="runtime-status-text">运行时就绪，等待启动协作任务</span>
             </div>
           </div>
-
-          <!-- Execution Stats Summary -->
-          <div class="panel-card mt-3">
-            <h4 class="small-title">协作流程统计</h4>
-            <div class="metrics-grid">
-              <div class="metric-cell">
-                <span class="m-val tabular" id="metric-step-count">0</span>
-                <span class="m-lbl">协作步骤</span>
-              </div>
-              <div class="metric-cell">
-                <span class="m-val tabular" id="metric-agents-involved">0</span>
-                <span class="m-lbl">协同商家</span>
-              </div>
-              <div class="metric-cell">
-                <span class="m-val tabular" id="metric-total-latency">0ms</span>
-                <span class="m-lbl">累计耗时</span>
-              </div>
-              <div class="metric-cell">
-                <span class="m-val" id="metric-engine-mode">本地规则</span>
-                <span class="m-lbl">执行引擎</span>
-              </div>
-            </div>
-          </div>
         </div>
 
         <!-- Col 2: Step-by-Step Timeline -->
@@ -473,8 +450,8 @@
                 <div class="pipeline-preview" aria-hidden="true">
                   <div class="pipeline-stage"><span class="stage-num">01</span><span>动态发现 Manifest 能力节点</span></div>
                   <div class="pipeline-stage"><span class="stage-num">02</span><span>三维信任分与指数退避熔断校验</span></div>
-                  <div class="pipeline-stage"><span class="stage-num">03</span><span>并行调用与响应 Schema 防投毒</span></div>
-                  <div class="pipeline-stage"><span class="stage-num">04</span><span>实付到手价（含运费与库存）汇总</span></div>
+                  <div class="pipeline-stage"><span class="stage-num">03</span><span>并行调用、Schema 与伪造收据拦截</span></div>
+                  <div class="pipeline-stage"><span class="stage-num">04</span><span>三层价格共识与冷启动替补汇总</span></div>
                 </div>
               </div>
             </div>
@@ -495,9 +472,34 @@
               <div class="empty-state">
                 <svg class="icon-svg empty-svg"><use href="#icon-bar-chart"/></svg>
                 <p>协作成果将在此处汇总</p>
-                <small>包含含运费到手价最优选、订单统一物流或数字预约凭证</small>
+                <small class="empty-sub-balanced">汇总最优到手价、物流轨迹或数字预约凭证</small>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Horizontal Execution Metrics Strip -->
+      <div class="panel-card metrics-strip-card section-gap-top">
+        <div class="metrics-strip-label">
+          <h4 class="small-title" style="margin-bottom:0;">协作流程统计</h4>
+        </div>
+        <div class="metrics-grid metrics-grid-row">
+          <div class="metric-cell">
+            <span class="m-val tabular" id="metric-step-count">0</span>
+            <span class="m-lbl">协作步骤</span>
+          </div>
+          <div class="metric-cell">
+            <span class="m-val tabular" id="metric-agents-involved">0</span>
+            <span class="m-lbl">协同商家</span>
+          </div>
+          <div class="metric-cell">
+            <span class="m-val tabular" id="metric-total-latency">0ms</span>
+            <span class="m-lbl">累计耗时</span>
+          </div>
+          <div class="metric-cell">
+            <span class="m-val" id="metric-engine-mode">本地规则</span>
+            <span class="m-lbl">执行引擎</span>
           </div>
         </div>
       </div>
@@ -509,7 +511,7 @@
             <h3 class="panel-title" style="margin-bottom:0.15rem;">
               <svg class="icon-svg title-icon"><use href="#icon-file-text"/></svg> 最近协作证据账本 (Audit &amp; Replay Ledger)
             </h3>
-            <p class="small-text" style="margin-bottom:0;">持久化记录每次后端协作的熔断拦截、Schema 拒收、异常低价隔离与签名收据编号，支持一键回放。</p>
+            <p class="small-text" style="margin-bottom:0;">持久化记录熔断拦截、Schema/伪签拒收、异常低价隔离、冷启动替补与签名收据编号，支持一键回放。</p>
           </div>
           <button type="button" class="btn btn-outline btn-sm" onclick="app.loadRecentRuns()">
             <svg class="icon-svg"><use href="#icon-refresh"/></svg> 刷新记录
@@ -522,8 +524,8 @@
                 <th>Run ID / 时间</th>
                 <th>场景</th>
                 <th>状态与步骤</th>
-                <th>风控证据（熔断 / 拒收 / 隔离 / 恢复）</th>
-                <th>报价收据</th>
+                <th>风控证据（熔断 / 拒收 / 伪签 / 隔离 / 替补 / 恢复）</th>
+                <th>报价收据 / 基准</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -548,17 +550,17 @@
         <div class="info-card">
           <div class="card-icon-box"><svg class="icon-svg"><use href="#icon-lock"/></svg></div>
           <h4>来源可验证性 (0-30分)</h4>
-          <p>检查 <code>/.well-known/agent-network.json</code> 是否可解析、域名与 Endpoint 匹配度及 SHA-256 签名凭据，支持详情页实时重新验真。</p>
+          <p>校验 <code>agent-network.json</code> 域名匹配与 SHA-256 签名，支持详情页实时重新验真。</p>
         </div>
         <div class="info-card">
           <div class="card-icon-box"><svg class="icon-svg"><use href="#icon-trending-up"/></svg></div>
           <h4>历史成功率与三态熔断 (0-40分)</h4>
-          <p>基于真实调用日志计算并施加连败衰减；连续失败 3 次触发熔断隔离，冷却期后进入半开试探恢复，避免永久误杀。</p>
+          <p>连续失败 3 次触发指数退避隔离，冷却结束后半开试探自动恢复健康商户。</p>
         </div>
         <div class="info-card">
           <div class="card-icon-box"><svg class="icon-svg"><use href="#icon-zap"/></svg></div>
           <h4>响应延迟分位数 (0-30分)</h4>
-          <p>测量 p50 往返耗时：小于 200ms 得满分，大于 2000ms 得零分。保障多智能体协作链条的高效敏捷。</p>
+          <p>按真实 p50 往返耗时阶梯计分：&le;200ms 满分，&ge;2000ms 归零，保障协同响应速度。</p>
         </div>
       </div>
 
@@ -610,6 +612,37 @@
             <!-- Dynamically populated -->
           </tbody>
         </table>
+      </div>
+
+      <!-- Cold-Quorum Price Consensus Reference Bands -->
+      <div class="trust-charts-card section-gap-top" id="price-priors-card">
+        <div class="runs-ledger-header" style="margin-bottom:0.75rem;">
+          <div>
+            <h3 class="panel-title" style="margin-bottom:0.15rem;">
+              <svg class="icon-svg title-icon"><use href="#icon-scale"/></svg> 价格共识基准与防钓鱼参考带 (3-Tier Cold-Quorum Priors)
+            </h3>
+            <p class="small-text" style="margin-bottom:0;">当单轮有效报价不足 3 家（冷启动仲裁）时，按「历史清洁中位价 &rarr; 已验真同行目录价」校验异常低价与虚标高价（安全带 35%–3.0&times;）。</p>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" onclick="app.loadPricePriors()">
+            <svg class="icon-svg"><use href="#icon-refresh"/></svg> 刷新基准
+          </button>
+        </div>
+        <div class="runs-table-wrap">
+          <table class="trust-table runs-table">
+            <thead>
+              <tr>
+                <th>商品名称</th>
+                <th>基准来源</th>
+                <th>参考中位价</th>
+                <th>安全价格带 (35%–3.0&times;)</th>
+                <th>样本 / 商家数</th>
+              </tr>
+            </thead>
+            <tbody id="price-priors-body">
+              <tr><td colspan="5" class="small-text" style="text-align:center; padding:1.1rem;">正在加载价格参考带...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -924,9 +957,16 @@
           </div>
           <div id="modal-agent-catalog" class="catalog-preview-row" style="display:none;"></div>
           <div class="storefront-edit-bar">
+            <button type="button" class="btn btn-outline btn-sm" id="btn-toggle-digest-history" onclick="app.toggleDigestHistory()">
+              <svg class="icon-svg"><use href="#icon-clock"/></svg> 变更轨迹
+            </button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-storefront" onclick="app.toggleStorefrontEditor()">
               <svg class="icon-svg"><use href="#icon-sliders"/></svg> 编辑目录与营业时间
             </button>
+          </div>
+          <div id="modal-digest-history-panel" class="storefront-edit-panel" style="display:none;">
+            <strong style="font-size:0.84rem; display:block; margin-bottom:0.5rem;">清单目录摘要 (catalog_digest) 变更审计</strong>
+            <div id="modal-digest-history-list" class="small-text" style="margin-bottom:0;">点击加载...</div>
           </div>
           <div id="edit-storefront-panel" class="storefront-edit-panel" style="display:none;">
             <div class="form-row">

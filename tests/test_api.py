@@ -461,6 +461,9 @@ class TestAPIEndpoints(unittest.TestCase):
             "edit-storefront-panel",
             "btn-edit-storefront",
             "btn-verify-quote-receipt",
+            "price-priors-card",
+            "modal-digest-history-panel",
+            "btn-toggle-digest-history",
         ]
         for elem_id in required_ids:
             self.assertIn(elem_id, html)

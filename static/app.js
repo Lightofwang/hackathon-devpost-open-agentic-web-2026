@@ -486,6 +486,8 @@ const app = {
 
       const editPanel = document.getElementById('edit-storefront-panel');
       if (editPanel) editPanel.style.display = 'none';
+      const dgPanel = document.getElementById('modal-digest-history-panel');
+      if (dgPanel) dgPanel.style.display = 'none';
       const editPrice = document.getElementById('edit-agent-price');
       const editHours = document.getElementById('edit-agent-hours');
       const editCatalog = document.getElementById('edit-agent-catalog');
@@ -509,6 +511,46 @@ const app = {
     if (!panel) return;
     const next = forceShow === null ? panel.style.display === 'none' : Boolean(forceShow);
     panel.style.display = next ? 'block' : 'none';
+  },
+
+  async toggleDigestHistory(forceShow = null) {
+    const panel = document.getElementById('modal-digest-history-panel');
+    const list = document.getElementById('modal-digest-history-list');
+    if (!panel || !list || !this.state.selectedAgent) return;
+    const next = forceShow === null ? panel.style.display === 'none' : Boolean(forceShow);
+    panel.style.display = next ? 'block' : 'none';
+    if (!next) return;
+
+    list.innerHTML = '<span>正在加载摘要变更记录...</span>';
+    try {
+      const data = await this.api(`/api/agents/${encodeURIComponent(this.state.selectedAgent.id)}/digest-history?limit=10`);
+      const items = data.history || [];
+      if (!items.length) {
+        list.innerHTML = '<span>暂无摘要快照记录</span>';
+        return;
+      }
+      const srcLabels = { baseline: '初始基线', create: '首次发布', patch_update: 'PATCH 更新' };
+      list.innerHTML = items.map(h => {
+        const ts = h.changed_at ? new Date(h.changed_at).toLocaleString('zh-CN', { hour12: false }) : '—';
+        const diffHtml = (h.changed_fields && h.changed_fields.length)
+          ? `<div style="color:var(--text-main); font-family:var(--font-mono); font-size:0.73rem;">${h.changed_fields.map(f => this.escapeHtml(f)).join(' · ')}</div>`
+          : `<div style="color:var(--text-muted); font-size:0.73rem;">营业时间 ${this.escapeHtml(h.hours)} · ${this.escapeHtml(h.price_range)} · ${h.catalog_count} 项商品</div>`;
+        return `
+          <div class="digest-history-item">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+              <span>
+                <span class="badge ${h.is_baseline ? 'badge-neutral' : 'badge-warning'}">${this.escapeHtml(srcLabels[h.change_source] || h.change_source)}</span>
+                <code class="mono-id" title="${this.escapeHtml(h.catalog_digest)}" style="margin-left:0.35rem;">${this.escapeHtml(h.catalog_digest.slice(0, 18))}…</code>
+              </span>
+              <span class="mono-meta tabular">${this.escapeHtml(ts)}</span>
+            </div>
+            ${diffHtml}
+          </div>
+        `;
+      }).join('');
+    } catch (err) {
+      list.innerHTML = `<span style="color:#b91c1c;">加载失败: ${this.escapeHtml(err.message)}</span>`;
+    }
   },
 
   async saveStorefrontUpdate() {
@@ -1784,7 +1826,8 @@ const app = {
       human_takeover: { icon: 'sliders', label: '人类接管干预' },
       human_skip: { icon: 'skip-forward', label: '人类跳过节点' },
       invoke_quote: { icon: 'tag', label: '并行获取商家报价' },
-      aggregate_quotes: { icon: 'scale', label: '到手价汇总分析' },
+      backup_failover_quote: { icon: 'refresh', label: '冷启动替补报价' },
+      aggregate_quotes: { icon: 'scale', label: '三层共识到手价汇总' },
       query_status: { icon: 'truck', label: '实时物流追踪' },
       cross_check_warehouse: { icon: 'package', label: '跨仓出库核实' },
       check_slot_availability: { icon: 'clock', label: '预约时段排期' },
@@ -1873,10 +1916,12 @@ const app = {
           : (q.in_stock === false
               ? `<span class="badge badge-danger">库存不足 (${q.stock_qty ?? 0})</span>`
               : (isBest
-                  ? `<span class="badge badge-success">最优到手价</span>`
-                  : (q.recovered_from_half_open
-                      ? `<span class="badge badge-warning">半开恢复</span>`
-                      : `<span class="mono-meta">现货 (${q.stock_qty ?? '—'})</span>`)));
+                  ? `<span class="badge badge-success">${q.backup_failover ? '替补最优价' : '最优到手价'}</span>`
+                  : (q.backup_failover
+                      ? `<span class="badge badge-warning">冷启动替补</span>`
+                      : (q.recovered_from_half_open
+                          ? `<span class="badge badge-warning">半开恢复</span>`
+                          : `<span class="mono-meta">现货 (${q.stock_qty ?? '—'})</span>`))));
         return `
           <tr class="${rowClass}">
             <td>
@@ -1893,9 +1938,17 @@ const app = {
 
       const outlierCount = (res.peer_outliers || []).length;
       const schemaRejCount = (res.schema_rejections || []).length;
-      const guardBanner = (outlierCount || schemaRejCount)
+      const forgedRejCount = (res.forged_receipt_rejections || []).length;
+      const failoverCount = (res.backup_failovers || []).length;
+      const refSrcMap = {
+        live_peer_median: '同行中位价',
+        historical_item_prior: '历史清洁基准',
+        verified_catalog_prior: '已验真目录基准',
+      };
+      const refLabel = refSrcMap[res.reference_source] || '';
+      const guardBanner = (outlierCount || schemaRejCount || forgedRejCount || failoverCount)
         ? `<div class="risk-warning-banner" style="padding:0.65rem 0.85rem; font-size:0.8rem;">
-             <strong>安全防线生效：</strong>已拦截 Schema/价差异常 ${schemaRejCount} 次，隔离同行偏离异常报价 ${outlierCount} 家。
+             <strong>安全防线生效：</strong>Schema 拦截 ${schemaRejCount} 次 · 伪造收据拦截 ${forgedRejCount} 次 · 异常报价隔离 ${outlierCount} 家${failoverCount ? ` · 冷启动替补 ${failoverCount} 家` : ''}${refLabel ? `（基准：${refLabel}）` : ''}。
            </div>`
         : '';
 
@@ -2032,6 +2085,7 @@ const app = {
                 <br><span class="mono-id">${this.escapeHtml(agent.id)}</span>
                 <div class="verify-reason-chip">${this.escapeHtml(this.verifyReasonLabel(agent.verify_reason))}</div>
                 ${agent.catalog_digest ? `<span class="digest-chip" title="${this.escapeHtml(agent.catalog_digest)}">${this.escapeHtml(agent.catalog_digest.slice(0, 15))}…</span>` : ''}
+                ${agent.digest_change_count > 0 ? `<button type="button" class="digest-change-chip" onclick="app.openAgentDetail('${this.escapeHtml(agent.id)}').then(() => app.toggleDigestHistory(true))">变更 ${agent.digest_change_count} 次</button>` : ''}
               </div>
             </div>
           </td>
@@ -2098,6 +2152,39 @@ const app = {
     } catch (err) {
       console.error('Failed to load trust history:', err);
     }
+    this.loadPricePriors();
+  },
+
+  async loadPricePriors() {
+    const tbody = document.getElementById('price-priors-body');
+    if (!tbody) return;
+    try {
+      const res = await this.api('/api/price-priors?limit=12');
+      const priors = res.priors || [];
+      if (!priors.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="small-text" style="text-align:center; padding:1rem;">暂无价格基准数据</td></tr>`;
+        return;
+      }
+      const srcMap = {
+        historical_item_prior: { label: '历史清洁基准', cls: 'badge-success' },
+        verified_catalog_prior: { label: '已验真目录基准', cls: 'badge-neutral' },
+        historical_single: { label: '单样本历史', cls: 'badge-warning' },
+      };
+      tbody.innerHTML = priors.map(p => {
+        const sm = srcMap[p.source] || { label: p.source, cls: 'badge-neutral' };
+        return `
+          <tr>
+            <td><strong>${this.escapeHtml(p.item_display)}</strong></td>
+            <td><span class="badge ${sm.cls}">${this.escapeHtml(sm.label)}</span></td>
+            <td class="tabular"><strong>¥${p.median_price}</strong></td>
+            <td class="tabular"><span class="mono-id">¥${p.safe_low} – ¥${p.safe_high}</span></td>
+            <td class="tabular">${p.sample_count} 样本 · ${p.contributors_count} 家商家</td>
+          </tr>
+        `;
+      }).join('');
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="5" class="small-text" style="text-align:center; color:#b91c1c;">加载参考带失败: ${this.escapeHtml(err.message)}</td></tr>`;
+    }
   },
 
   _drawSvgCurve(svgEl, values, minY, maxY, strokeColor, fillColor, statuses = null) {
@@ -2144,8 +2231,9 @@ const app = {
     if (!statuses && minY === 0 && maxY === 100) {
       const ty = padT + plotH - (0.8 * plotH);
       thresholdLine = `
-        <line x1="${padL}" y1="${ty.toFixed(1)}" x2="${W - padR}" y2="${ty.toFixed(1)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.2" opacity="0.65"/>
-        <text x="${W - padR}" y="${(ty - 4).toFixed(1)}" text-anchor="end" fill="#047857" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">安全线 80</text>
+        <line x1="${padL}" y1="${ty.toFixed(1)}" x2="${W - padR}" y2="${ty.toFixed(1)}" stroke="#10b981" stroke-dasharray="5,4" stroke-width="1.2" opacity="0.7"/>
+        <rect x="${(W - padR - 64).toFixed(1)}" y="${(ty + 4).toFixed(1)}" width="62" height="16" rx="4" fill="#f8f6f0" opacity="0.9"/>
+        <text x="${W - padR - 4}" y="${(ty + 15).toFixed(1)}" text-anchor="end" fill="#047857" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">安全线 80</text>
       `;
     }
 
@@ -2558,15 +2646,21 @@ const app = {
         tbody.innerHTML = `<tr><td colspan="6" class="small-text" style="text-align:center; padding:1.25rem;">暂无后端协作记录；可通过 REST API <code>POST /api/runs</code> 或运行演示任务后在此回放证据。</td></tr>`;
         return;
       }
+      const refShort = {
+        live_peer_median: '同行中位',
+        historical_item_prior: '历史基准',
+        verified_catalog_prior: '目录基准',
+      };
       tbody.innerHTML = runs.map(r => {
         const ts = r.created_at ? new Date(r.created_at).toLocaleString('zh-CN', { hour12: false }) : '—';
+        const rTag = refShort[r.reference_source] || '';
         return `
           <tr>
             <td><code class="mono-id">${this.escapeHtml(r.run_id)}</code><br><span class="mono-meta">${this.escapeHtml(ts)}</span></td>
             <td><span class="cap-badge">${this.escapeHtml(r.scenario)}</span></td>
             <td class="tabular"><span class="badge ${r.status === 'completed' ? 'badge-success' : 'badge-warning'}">${this.escapeHtml(r.status)}</span> · ${r.steps_count} 步</td>
-            <td class="tabular">熔断 ${r.blocked_count} · 拒收 ${r.schema_rejection_count} · 隔离 ${r.outlier_count} · 恢复 ${r.recovered_count}</td>
-            <td>${r.quote_receipt_id ? `<code class="mono-id">${this.escapeHtml(r.quote_receipt_id)}</code>` : '<span class="mono-meta">—</span>'}</td>
+            <td class="tabular">熔断 ${r.blocked_count} · 拒收 ${r.schema_rejection_count} · 伪签 ${r.forged_receipt_count || 0} · 隔离 ${r.outlier_count} · 替补 ${r.backup_failover_count || 0} · 恢复 ${r.recovered_count}</td>
+            <td>${r.quote_receipt_id ? `<code class="mono-id">${this.escapeHtml(r.quote_receipt_id)}</code>` : '<span class="mono-meta">—</span>'}${rTag ? `<br><span class="mono-meta">${this.escapeHtml(rTag)}</span>` : ''}</td>
             <td><button type="button" class="btn btn-outline btn-sm" onclick="app.replayRun('${this.escapeHtml(r.run_id)}')">回放</button></td>
           </tr>
         `;
