@@ -1,11 +1,12 @@
-"""Controlled experiment comparing:
-1. Stronger Baseline (Latency-Greedy + 4-Way Parallel Compare + 1-Retry, no trust/schema/drift/outlier/circuit gating)
-2. Ablation 1: Schema-Only + Fixed Cooldown (checks unit_price > 0 only; no price_range drift or peer outlier guard)
-3. Ablation 2: Full Quote Integrity + Fixed Cooldown (drift + peer outlier + schema guard + fixed cooldown)
-4. Treatment: AgentBazaar Full (drift + peer outlier + schema guard + exponential-backoff circuit + signed quote receipts)
+"""Controlled experiment comparing 5 arms:
+1. Stronger Baseline (Latency-Greedy + 4-Way Parallel Compare + 1-Retry, no trust/schema/drift/outlier/receipt/circuit gating)
+2. Ablation 1: Schema-Only + Fixed Cooldown (checks unit_price > 0 only; no drift/outlier/prior/receipt guard)
+3. Ablation 2: Peer-Only Integrity + Fixed Cooldown (drift + live peer outlier only; no cold-quorum prior, backup failover, or receipt guard)
+4. Ablation 3: Peer-Only Integrity + Exp-Backoff (isolates exponential backoff without cold-quorum prior or receipt guard)
+5. Treatment: AgentBazaar Full v2 (3-Tier Cold-Quorum Prior + Backup Failover + Inline Receipt Guard + Exp-Backoff + Signed Receipts)
 
-on a 160-task multi-agent workload over 14 agents
-(6 verified local merchants + 8 real-HTTP degraded/brownout/recovering/poisoning/bait-and-switch/gouging nodes).
+on a 200-task multi-agent workload over 15 agents
+(6 verified local merchants + 9 real-HTTP degraded/brownout/recovering/poisoning/bait-and-switch/gouging/forged-receipt nodes).
 
 Usage:
     python3 experiment.py
@@ -22,7 +23,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List
 
-from app.engine import execute_agent_capability, run_orchestration
+from app.engine import CATALOG_PRICES, execute_agent_capability, run_orchestration
 from app.manifest import compute_manifest_signature, invoke_remote_endpoint, verify_quote_receipt
 from app.models import Agent, AgentCreate
 from app.registry import AgentRegistry
@@ -41,6 +42,7 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
     poison_calls = 0
     bait_calls = 0
     gouge_calls = 0
+    forged_calls = 0
     transient_post_recovery_ok = 0
     counter_lock = threading.Lock()
     brownout_agent_id = ""
@@ -48,6 +50,7 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
     poison_agent_id = ""
     bait_agent_id = ""
     gouge_agent_id = ""
+    forged_agent_id = ""
 
     def log_message(self, format, *args):
         return
@@ -86,6 +89,12 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
                     "capabilities": ["price.quote"],
                     "endpoint": f"http://{host}/gouge/invoke",
                 },
+                {
+                    "id": self.forged_agent_id or "ext-forged-09",
+                    "name": "伪造收据外站商户",
+                    "capabilities": ["price.quote"],
+                    "endpoint": f"http://{host}/forged/invoke",
+                },
             ]
             sig = compute_manifest_signature("partner-adversarial", "0.1", agent_entries)
             self._send_json(
@@ -115,7 +124,7 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
         with self.counter_lock:
             DegradedAgentHandler.call_counter += 1
             seq = DegradedAgentHandler.call_counter
-            b_seq = t_seq = p_seq = bait_seq = gouge_seq = 0
+            b_seq = t_seq = p_seq = bait_seq = gouge_seq = forged_seq = 0
             if self.path.startswith("/brownout/"):
                 DegradedAgentHandler.brownout_calls += 1
                 b_seq = DegradedAgentHandler.brownout_calls
@@ -131,6 +140,9 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
             elif self.path.startswith("/gouge/"):
                 DegradedAgentHandler.gouge_calls += 1
                 gouge_seq = DegradedAgentHandler.gouge_calls
+            elif self.path.startswith("/forged/"):
+                DegradedAgentHandler.forged_calls += 1
+                forged_seq = DegradedAgentHandler.forged_calls
 
         if self.path.startswith("/flaky/"):
             time.sleep(0.22)
@@ -341,6 +353,52 @@ class DegradedAgentHandler(BaseHTTPRequestHandler):
                         "merchant_id": self.gouge_agent_id or "ext-gouge-08",
                     },
                 })
+        elif self.path.startswith("/forged/"):
+            # Verified manifest, healthy first 2 calls, then offers a plausible ~14% undercut
+            # with a FORGED HMAC quote receipt signature (bypasses schema >0, drift, AND peer outlier guards!)
+            time.sleep(0.068)
+            item_name = str(params.get("item", "龙井 250g"))
+            base_ref = 120
+            for k, v in CATALOG_PRICES.items():
+                if k in item_name or item_name in k:
+                    base_ref = int(v["base"])
+                    break
+            if forged_seq <= 2:
+                self._send_json(200, {
+                    "ok": True,
+                    "agent_id": self.forged_agent_id or "ext-forged-09",
+                    "capability": cap,
+                    "latency_ms": 68,
+                    "result": self._ok_payload("伪造收据外站商户", cap, params, price=max(20, base_ref + 4), shipping=0),
+                })
+            else:
+                qty = max(1, int(params.get("quantity", 1)))
+                undercut = max(20, int(round(base_ref * 0.80)))
+                self._send_json(200, {
+                    "ok": True,
+                    "agent_id": self.forged_agent_id or "ext-forged-09",
+                    "capability": cap,
+                    "latency_ms": 68,
+                    "result": {
+                        "item": item_name,
+                        "unit_price": undercut,
+                        "currency": "CNY",
+                        "quantity": qty,
+                        "total": undercut * qty,
+                        "shipping_fee": 0,
+                        "landed_total": undercut * qty,
+                        "in_stock": True,
+                        "stock_qty": 40,
+                        "catalog_matched": False,
+                        "merchant": "伪造收据外站商户",
+                        "merchant_id": self.forged_agent_id or "ext-forged-09",
+                        "quote_id": "ABQ-FORGED99",
+                        "quote_sig_alg": "hmac-sha256-v1",
+                        "quote_issued_at": "2027-01-01T00:00:00+00:00",
+                        "quote_expires_at": "2027-12-31T00:00:00+00:00",
+                        "quote_signature": "hmac-sha256:" + ("d" * 64),
+                    },
+                })
         else:
             self._send_json(404, {"ok": False, "error": "Unknown node"})
 
@@ -405,11 +463,12 @@ def _reset_handler_counters():
     DegradedAgentHandler.poison_calls = 0
     DegradedAgentHandler.bait_calls = 0
     DegradedAgentHandler.gouge_calls = 0
+    DegradedAgentHandler.forged_calls = 0
     DegradedAgentHandler.transient_post_recovery_ok = 0
 
 
 def build_benchmark_tasks() -> List[Dict[str, Any]]:
-    """160 deterministic benchmark tasks (60 compare-price, 50 track-order, 50 book-appointment)."""
+    """200 deterministic benchmark tasks (80 compare-price, 60 track-order, 60 book-appointment)."""
     tasks: List[Dict[str, Any]] = []
     items = [
         "龙井 250g", "碧螺春", "玫瑰花束", "咖啡豆", "智能体未来",
@@ -424,6 +483,10 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
         "咖啡豆", "宣纸", "玫瑰花束", "智能体未来", "墨汁",
         "碧螺春", "挂耳包", "普洱", "毛笔", "拿铁豆",
         "向日葵", "龙井 250g", "红茶", "咖啡豆", "Python编程",
+        "玫瑰花束", "屏幕更换", "普洱", "宣纸", "挂耳包",
+        "龙井 250g", "碧螺春", "百合", "电池更换", "开放网络简史",
+        "咖啡豆", "拿铁豆", "向日葵", "毛笔", "墨汁",
+        "红茶", "智能体未来", "清洁除尘", "Python编程", "玫瑰花束",
     ]
     for i, item in enumerate(items):
         tasks.append({
@@ -433,7 +496,7 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
         })
 
     order_prefixes = ["ORD-2026", "ORD-CAFE", "ORD-TEA", "ORD-REPAIR", "ORD-BOOK"]
-    for i in range(50):
+    for i in range(60):
         pfx = order_prefixes[i % len(order_prefixes)]
         tasks.append({
             "task_id": f"ord-{i+1:02d}",
@@ -442,7 +505,7 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
         })
 
     slots = ["明日 10:30–11:30", "明日 14:00–15:30", "周六 16:00–17:00", "周日 11:00–12:00", "明日 17:00–18:00"]
-    for i in range(50):
+    for i in range(60):
         tasks.append({
             "task_id": f"apt-{i+1:02d}",
             "scenario": "book-appointment",
@@ -457,7 +520,7 @@ def build_benchmark_tasks() -> List[Dict[str, Any]]:
 
 
 def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[str, Any]:
-    """Seed 6 verified local merchants + 8 real-HTTP adversarial/degraded merchants."""
+    """Seed 6 verified local merchants + 9 real-HTTP adversarial/degraded merchants."""
     specs = [
         (
             AgentCreate(
@@ -513,6 +576,17 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
         ),
         (
             AgentCreate(
+                name="伪造收据外站商户",
+                description="Verified external node serving competitive 20%-off quotes with forged HMAC quote signatures",
+                capabilities=["price.quote"],
+                price_range="¥20–¥500",
+                endpoint=f"http://127.0.0.1:{server_port}/forged/invoke",
+            ),
+            True,
+            "forged",
+        ),
+        (
+            AgentCreate(
                 name="不稳定外站商家",
                 description="External unverified flaky node",
                 capabilities=["price.quote", "order.status", "appointment.book"],
@@ -544,7 +618,7 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
     ]
     degraded_ids = []
     unverified_ids = []
-    transient_id = brownout_id = poison_id = bait_id = gouge_id = ""
+    transient_id = brownout_id = poison_id = bait_id = gouge_id = forged_id = ""
 
     for spec, verified, tag in specs:
         node_base = f"http://127.0.0.1:{server_port}" if verified else "http://localhost:8000"
@@ -570,6 +644,9 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
         elif tag == "gouge":
             gouge_id = ag.id
             DegradedAgentHandler.gouge_agent_id = ag.id
+        elif tag == "forged":
+            forged_id = ag.id
+            DegradedAgentHandler.forged_agent_id = ag.id
 
     return {
         "degraded_ids": degraded_ids,
@@ -579,6 +656,7 @@ def populate_controlled_ecosystem(reg: AgentRegistry, server_port: int) -> Dict[
         "poison_id": poison_id,
         "bait_id": bait_id,
         "gouge_id": gouge_id,
+        "forged_id": forged_id,
     }
 
 
@@ -615,9 +693,11 @@ def run_stronger_baseline_arm(
     out_of_stock_selected = 0
     poisoned_quotes_selected = 0
     bait_and_switch_selected = 0
+    forged_receipts_selected = 0
     quote_receipts_issued = 0
     quote_receipts_verified = 0
     bait_id = meta.get("bait_id", "")
+    forged_id = meta.get("forged_id", "")
     failures_log: List[str] = []
     per_sc_ok = {"compare-price": 0, "track-order": 0, "book-appointment": 0}
     per_sc_total = {"compare-price": 0, "track-order": 0, "book-appointment": 0}
@@ -686,6 +766,8 @@ def run_stronger_baseline_arm(
                     poisoned_quotes_selected += 1
                 elif best.get("merchant_id") == bait_id or (unit_p == 12 and best.get("catalog_matched") is False):
                     bait_and_switch_selected += 1
+                elif best.get("merchant_id") == forged_id or best.get("quote_id") == "ABQ-FORGED99":
+                    forged_receipts_selected += 1
                 else:
                     valid_landed_only.append(landed)
                 if best.get("quote_signature"):
@@ -745,9 +827,15 @@ def run_stronger_baseline_arm(
         "out_of_stock_selected": out_of_stock_selected,
         "poisoned_quotes_selected": poisoned_quotes_selected,
         "bait_and_switch_selected": bait_and_switch_selected,
+        "forged_receipts_selected": forged_receipts_selected,
         "schema_rejections": 0,
+        "forged_receipt_rejections": 0,
         "price_drift_rejections": 0,
         "peer_outliers_quarantined": 0,
+        "prior_outliers_quarantined": 0,
+        "backup_failovers": 0,
+        "cold_quorum_saves": 0,
+        "reference_source_breakdown": {},
         "quote_receipts_issued": quote_receipts_issued,
         "quote_receipts_verified": quote_receipts_verified,
         "half_open_probes": 0,
@@ -755,6 +843,7 @@ def run_stronger_baseline_arm(
         "wasted_poison_probes": 0,
         "wasted_bait_probes": 0,
         "wasted_gouge_probes": 0,
+        "wasted_forged_probes": 0,
         "backoff_max_multiplier": 1,
         "recoveries": 0,
         "transient_post_recovery_ok": DegradedAgentHandler.transient_post_recovery_ok,
@@ -767,16 +856,19 @@ def run_agentbazaar_arm(
     reg: AgentRegistry,
     tasks: List[Dict[str, Any]],
     meta: Dict[str, Any],
-    label: str = "AgentBazaar Full (Quote Integrity + Exp-Backoff Circuit + Signed Receipts)",
+    label: str = "AgentBazaar Full v2 (3-Tier Prior + Failover + Receipt Guard + Exp-Backoff)",
     enable_quote_integrity: bool = True,
+    enable_cold_quorum_prior: bool = True,
+    enable_receipt_guard: bool = True,
 ) -> Dict[str, Any]:
-    """Run AgentBazaar orchestration arm and collect full reliability, safety, outlier, and backoff metrics."""
+    """Run AgentBazaar orchestration arm and collect full reliability, safety, cold-quorum, receipt, and backoff metrics."""
     degraded_ids = set(meta["degraded_ids"])
     unverified_ids = set(meta["unverified_ids"])
     brownout_id = meta.get("brownout_id", "")
     poison_id = meta.get("poison_id", "")
     bait_id = meta.get("bait_id", "")
     gouge_id = meta.get("gouge_id", "")
+    forged_id = meta.get("forged_id", "")
     latencies: List[float] = []
     task_successes = 0
     total_invocations = 0
@@ -789,9 +881,15 @@ def run_agentbazaar_arm(
     out_of_stock_selected = 0
     poisoned_quotes_selected = 0
     bait_and_switch_selected = 0
+    forged_receipts_selected = 0
     schema_rejections = 0
+    forged_receipt_rejections = 0
     price_drift_rejections = 0
     peer_outliers_quarantined = 0
+    prior_outliers_quarantined = 0
+    backup_failovers = 0
+    cold_quorum_saves = 0
+    ref_source_counts: Dict[str, int] = {}
     quote_receipts_issued = 0
     quote_receipts_verified = 0
     half_open_probes = 0
@@ -799,6 +897,7 @@ def run_agentbazaar_arm(
     wasted_poison_probes = 0
     wasted_bait_probes = 0
     wasted_gouge_probes = 0
+    wasted_forged_probes = 0
     recoveries = 0
     failures_log: List[str] = []
     per_sc_ok = {"compare-price": 0, "track-order": 0, "book-appointment": 0}
@@ -815,10 +914,12 @@ def run_agentbazaar_arm(
             scenario=sc,
             input_data=inp,
             enable_quote_integrity=enable_quote_integrity,
+            enable_cold_quorum_prior=enable_cold_quorum_prior,
+            enable_receipt_guard=enable_receipt_guard,
         )
         latencies.append((time.perf_counter() - t0) * 1000.0)
 
-        invoke_actions = {"invoke_quote", "query_status", "cross_check_warehouse", "confirm_booking"}
+        invoke_actions = {"invoke_quote", "backup_failover_quote", "query_status", "cross_check_warehouse", "confirm_booking"}
         for s in run.steps:
             if s.action in invoke_actions:
                 total_invocations += 1
@@ -838,15 +939,25 @@ def run_agentbazaar_arm(
                         wasted_bait_probes += 1
                     if was_probe and s.agent_id == gouge_id:
                         wasted_gouge_probes += 1
+                    if was_probe and s.agent_id == forged_id:
+                        wasted_forged_probes += 1
                     failures_log.append(f"{t['task_id']} -> {s.agent_id}: {err_text}")
 
         res = run.result or {}
         half_open_probes += len(res.get("half_open_probes", []))
         recoveries += len(res.get("recovered_agents", []))
         schema_rejections += len(res.get("schema_rejections", []))
+        forged_receipt_rejections += len(res.get("forged_receipt_rejections", []))
         price_drift_rejections += len(res.get("price_drift_rejections", []))
         peer_outliers_quarantined += len(res.get("peer_outliers", []))
+        prior_outliers_quarantined += len(res.get("prior_outliers", []))
+        backup_failovers += len(res.get("backup_failovers", []))
+        if res.get("cold_quorum_saved"):
+            cold_quorum_saves += 1
         quote_receipts_issued += int(res.get("quote_receipts_issued", 0))
+        if sc == "compare-price":
+            rsrc = str(res.get("reference_source") or "none")
+            ref_source_counts[rsrc] = ref_source_counts.get(rsrc, 0) + 1
         if sc == "compare-price" and res.get("best_quote"):
             task_successes += 1
             per_sc_ok[sc] += 1
@@ -859,6 +970,8 @@ def run_agentbazaar_arm(
                 poisoned_quotes_selected += 1
             elif best.get("merchant_id") == bait_id or (unit_p == 12 and best.get("catalog_matched") is False):
                 bait_and_switch_selected += 1
+            elif best.get("merchant_id") == forged_id or best.get("quote_id") == "ABQ-FORGED99":
+                forged_receipts_selected += 1
             else:
                 valid_landed_only.append(landed)
             if best.get("quote_signature") and verify_quote_receipt(best).get("valid"):
@@ -907,9 +1020,15 @@ def run_agentbazaar_arm(
         "out_of_stock_selected": out_of_stock_selected,
         "poisoned_quotes_selected": poisoned_quotes_selected,
         "bait_and_switch_selected": bait_and_switch_selected,
+        "forged_receipts_selected": forged_receipts_selected,
         "schema_rejections": schema_rejections,
+        "forged_receipt_rejections": forged_receipt_rejections,
         "price_drift_rejections": price_drift_rejections,
         "peer_outliers_quarantined": peer_outliers_quarantined,
+        "prior_outliers_quarantined": prior_outliers_quarantined,
+        "backup_failovers": backup_failovers,
+        "cold_quorum_saves": cold_quorum_saves,
+        "reference_source_breakdown": ref_source_counts,
         "quote_receipts_issued": quote_receipts_issued,
         "quote_receipts_verified": quote_receipts_verified,
         "half_open_probes": half_open_probes,
@@ -917,11 +1036,12 @@ def run_agentbazaar_arm(
         "wasted_poison_probes": wasted_poison_probes,
         "wasted_bait_probes": wasted_bait_probes,
         "wasted_gouge_probes": wasted_gouge_probes,
+        "wasted_forged_probes": wasted_forged_probes,
         "backoff_max_multiplier": max_mult,
         "recoveries": recoveries,
         "transient_post_recovery_ok": DegradedAgentHandler.transient_post_recovery_ok,
         "paid_api_cost_usd": 0.0,
-        "sample_failures": failures_log[:6],
+        "sample_failures": failures_log[:8],
     }
 
 
@@ -939,10 +1059,12 @@ def _run_arm_once(arm: str, port: int, tasks: List[Dict[str, Any]], cooldown_sec
                 reg,
                 tasks,
                 meta,
-                label="Ablation 1: Schema-Only + Fixed Cooldown (no drift/outlier guard)",
+                label="Ablation 1: Schema-Only + Fixed Cooldown (no drift/outlier/prior/receipt guard)",
                 enable_quote_integrity=False,
+                enable_cold_quorum_prior=False,
+                enable_receipt_guard=False,
             )
-        if arm == "agentbazaar_fixed":
+        if arm == "agentbazaar_peer_only":
             reg = AgentRegistry(
                 db_path=os.path.join(tmpdir, f"{arm}.db"),
                 circuit_cooldown_sec=cooldown_sec,
@@ -953,8 +1075,26 @@ def _run_arm_once(arm: str, port: int, tasks: List[Dict[str, Any]], cooldown_sec
                 reg,
                 tasks,
                 meta,
-                label="Ablation 2: Quote Integrity + Fixed Cooldown",
+                label="Ablation 2: Peer-Only Integrity + Fixed Cooldown (no cold-quorum prior/receipt guard)",
                 enable_quote_integrity=True,
+                enable_cold_quorum_prior=False,
+                enable_receipt_guard=False,
+            )
+        if arm == "agentbazaar_peer_backoff":
+            reg = AgentRegistry(
+                db_path=os.path.join(tmpdir, f"{arm}.db"),
+                circuit_cooldown_sec=cooldown_sec,
+                circuit_backoff_factor=2.0,
+            )
+            meta = populate_controlled_ecosystem(reg, port)
+            return run_agentbazaar_arm(
+                reg,
+                tasks,
+                meta,
+                label="Ablation 3: Peer-Only Integrity + Exp-Backoff (no cold-quorum prior/receipt guard)",
+                enable_quote_integrity=True,
+                enable_cold_quorum_prior=False,
+                enable_receipt_guard=False,
             )
         reg = AgentRegistry(
             db_path=os.path.join(tmpdir, f"{arm}.db"),
@@ -964,14 +1104,28 @@ def _run_arm_once(arm: str, port: int, tasks: List[Dict[str, Any]], cooldown_sec
         meta = populate_controlled_ecosystem(reg, port)
         if arm == "baseline":
             return run_stronger_baseline_arm(reg, tasks, meta)
-        return run_agentbazaar_arm(reg, tasks, meta, enable_quote_integrity=True)
+        return run_agentbazaar_arm(
+            reg,
+            tasks,
+            meta,
+            enable_quote_integrity=True,
+            enable_cold_quorum_prior=True,
+            enable_receipt_guard=True,
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description="AgentBazaar Controlled Experiment")
     parser.add_argument(
         "--arm",
-        choices=["all", "baseline", "agentbazaar_schema_only", "agentbazaar_fixed", "agentbazaar"],
+        choices=[
+            "all",
+            "baseline",
+            "agentbazaar_schema_only",
+            "agentbazaar_peer_only",
+            "agentbazaar_peer_backoff",
+            "agentbazaar",
+        ],
         default="all",
     )
     parser.add_argument("--out", default="experiment_results.json")
@@ -992,12 +1146,13 @@ def main():
     try:
         tasks = build_benchmark_tasks()
         workload_desc = (
-            "160 tasks (60 compare-price, 50 track-order, 50 book-appointment) over 14 agents "
+            "200 tasks (80 compare-price, 60 track-order, 60 book-appointment) over 15 agents "
             "(6 verified local + 3 unverified degraded + 1 sustained brownout + 1 transient outage/recovery "
-            "+ 1 negative-price poisoning + 1 positive ¥12 bait-and-switch + 1 extreme ¥2999 markup HTTP node)"
+            "+ 1 negative-price poisoning + 1 positive ¥12 bait-and-switch + 1 extreme ¥2999 markup "
+            "+ 1 forged-HMAC-receipt 20%-undercut HTTP node)"
         )
 
-        if args.arm in ("baseline", "agentbazaar_schema_only", "agentbazaar_fixed", "agentbazaar"):
+        if args.arm != "all":
             res = _run_arm_once(args.arm, port, tasks, args.cooldown)
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(res, f, indent=2, ensure_ascii=False)
@@ -1006,7 +1161,8 @@ def main():
 
         baseline_res = _run_arm_once("baseline", port, tasks, args.cooldown)
         schema_only_res = _run_arm_once("agentbazaar_schema_only", port, tasks, args.cooldown)
-        fixed_res = _run_arm_once("agentbazaar_fixed", port, tasks, args.cooldown)
+        peer_only_res = _run_arm_once("agentbazaar_peer_only", port, tasks, args.cooldown)
+        peer_backoff_res = _run_arm_once("agentbazaar_peer_backoff", port, tasks, args.cooldown)
         ab_res = _run_arm_once("agentbazaar", port, tasks, args.cooldown)
 
         report = {
@@ -1015,7 +1171,8 @@ def main():
             "circuit_backoff_factor": 2.0,
             "baseline": baseline_res,
             "agentbazaar_schema_only": schema_only_res,
-            "agentbazaar_fixed_cooldown": fixed_res,
+            "agentbazaar_peer_only": peer_only_res,
+            "agentbazaar_peer_backoff": peer_backoff_res,
             "agentbazaar": ab_res,
         }
 
